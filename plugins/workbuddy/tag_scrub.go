@@ -30,10 +30,16 @@
 //   - Fail-open: an unterminated block, a divergence, or the 1 MB hold cap
 //     releases the buffer verbatim (pre-fix behavior) instead of eating the
 //     answer or stalling the stream.
-//   - Mid-content blocks are left alone: a summary/thought block appearing
-//     after real content is overwhelmingly real content (HTML tutorials),
-//     and stripping there would require balancing risk we cannot verify
-//     without the reporter's account.
+//   - Since 0.9.59 a mid-content / trailing block is stripped too, but only
+//     under a stricter shape (midScan): the opening line is EXACTLY
+//     "<thought>"/"<analysis>"/"<summary>"/"<think>" (≤3 leading spaces), it
+//     follows a blank line, it sits outside a fenced code block, and the block
+//     closes on an exactly-matching "</name>" line (a line ending with it also
+//     works — its leading text is kept). This is the "一大段文字然后出现标签
+//     <summary>" shape reported on deepseek-v4.1-flash; inline tags,
+//     <details><summary>, single-line "<summary>x</summary>", indented code
+//     and fenced samples all stay byte-for-byte. An unterminated block (or one
+//     past the 16 KB body cap) is replayed verbatim, opening line included.
 package main
 
 import (
@@ -61,29 +67,55 @@ type thoughtTagScrubber struct {
 	buf      string // held-back bytes not yet released (only while undecided)
 	decided  bool   // true once real content started (or fail-open tripped) — pass-through forever
 	scrubbed bool   // at least one block was removed (observability / tests)
+
+	// v0.9.59 mid-content state (active once decided): strip a standalone
+	// tag block that appears AFTER real content — the shape the reporter
+	// described as "一大段文字然后出现标签<summary>". Same fail-open
+	// philosophy, plus a fenced-code guard so HTML samples survive.
+	inited      bool
+	lineStart   bool   // next byte begins a line
+	prevBlank   bool   // previous line was blank (block boundary)
+	fence       string // active code-fence marker ("" = outside a fence)
+	pending     string // bytes held while deciding the current line/block
+	inBlock     bool   // holding a candidate block body
+	blockName   string // tag name of the block being held
+	blockOpen   string // the opening line, replayed verbatim on fail-open
+	lineHasText bool   // current line already carried non-space text
 }
 
-func newThoughtTagScrubber() *thoughtTagScrubber { return &thoughtTagScrubber{} }
+func newThoughtTagScrubber() *thoughtTagScrubber {
+	return &thoughtTagScrubber{inited: true, lineStart: true, prevBlank: true}
+}
+
+// ensureInit makes a zero-value scrubber behave like a fresh one.
+func (s *thoughtTagScrubber) ensureInit() {
+	if !s.inited {
+		s.inited = true
+		s.lineStart = true
+		s.prevBlank = true
+	}
+}
 
 // feed consumes one content fragment and returns the text safe to emit now.
 // While undecided it may return "" (everything held back); once decided it is
 // a pure pass-through with zero allocation.
 func (s *thoughtTagScrubber) feed(fragment string) string {
+	s.ensureInit()
 	if s.decided {
-		return fragment
+		return s.midScan(fragment)
 	}
 	s.buf += fragment
 	out, done := s.consume()
 	if done {
 		s.decided = true
 		s.buf = ""
-		return out
+		return s.midScan(out)
 	}
 	if len(s.buf) > tagScrubHoldLimit {
 		out := s.buf
 		s.buf = ""
 		s.decided = true
-		return out
+		return s.midScan(out)
 	}
 	return out
 }
@@ -93,13 +125,14 @@ func (s *thoughtTagScrubber) feed(fragment string) string {
 // thought, finish_reason=length) — the client sees the raw tail exactly as
 // it would have pre-fix, instead of losing it.
 func (s *thoughtTagScrubber) flush() string {
-	if s.decided {
-		return ""
+	s.ensureInit()
+	if !s.decided {
+		out := s.buf
+		s.buf = ""
+		s.decided = true
+		return s.midScan(out) + s.midFlush()
 	}
-	out := s.buf
-	s.buf = ""
-	s.decided = true
-	return out
+	return s.midFlush()
 }
 
 // consume strips complete leading tag blocks from s.buf and reports whether
@@ -173,6 +206,261 @@ func matchScrubTagOpen(s string) (name string, hdrLen int, ambiguous bool) {
 		}
 	}
 	return "", 0, false
+}
+
+// midBlockHoldLimit caps how many bytes a candidate mid-content block may
+// hold. A real summary/thought block is small; past this the hold is released
+// verbatim (fail-open) so a hostile upstream cannot stall a stream or balloon
+// memory.
+const midBlockHoldLimit = 16 << 10
+
+// midScan is the post-content scanner: it strips a *standalone* tag block —
+// an opening line that is exactly "<thought>"/"<analysis>"/"<summary>"/"<think>"
+// (small indentation tolerated), following a blank line, outside a fenced code
+// block — together with its body, up to a line that is exactly "</name>" or
+// ends with it. Everything else passes through byte-for-byte, and no byte is
+// held longer than the few needed to classify one line (or one block candidate,
+// capped by midBlockHoldLimit).
+func (s *thoughtTagScrubber) midScan(text string) string {
+	if text == "" {
+		return ""
+	}
+	s.pending += text
+	var out strings.Builder
+	s.midProcess(&out)
+	return out.String()
+}
+
+// midProcess drains as much of s.pending as it can classify right now.
+func (s *thoughtTagScrubber) midProcess(out *strings.Builder) {
+	for {
+		if s.inBlock {
+			if s.consumeBlock(out) {
+				continue
+			}
+			return
+		}
+		if s.lineStart {
+			if !s.decideLineStart(out) {
+				return
+			}
+			continue
+		}
+		if !s.emitThroughNewline(out) {
+			return
+		}
+	}
+}
+
+// midFlush releases whatever the mid scanner still holds (stream ended).
+func (s *thoughtTagScrubber) midFlush() string {
+	out := s.blockOpen + s.pending
+	s.pending = ""
+	s.blockOpen = ""
+	s.inBlock = false
+	s.blockName = ""
+	s.lineStart = false
+	s.lineHasText = true
+	return out
+}
+
+// emitThroughNewline emits pending through its first newline (or all of it
+// when no newline has arrived yet), keeping the per-line bookkeeping in sync.
+// It returns true when a whole line was emitted and more bytes may follow.
+func (s *thoughtTagScrubber) emitThroughNewline(out *strings.Builder) bool {
+	nl := strings.IndexByte(s.pending, '\n')
+	if nl < 0 {
+		p := s.pending
+		s.pending = ""
+		out.WriteString(p)
+		s.lineStart = false
+		if strings.TrimSpace(p) != "" {
+			s.lineHasText = true
+		}
+		return false
+	}
+	seg := s.pending[:nl]
+	out.WriteString(seg)
+	out.WriteByte('\n')
+	s.pending = s.pending[nl+1:]
+	if strings.TrimSpace(seg) != "" {
+		s.lineHasText = true
+	}
+	s.prevBlank = !s.lineHasText
+	s.lineHasText = false
+	s.lineStart = true
+	return true
+}
+
+// decideLineStart classifies the start of a line without releasing more than
+// it must. It returns false when more bytes are needed to decide; the caller
+// then holds them (bounded by the tag line's own length, a few bytes).
+func (s *thoughtTagScrubber) decideLineStart(out *strings.Builder) bool {
+	p := s.pending
+	i := 0
+	for i < len(p) && i < 4 && (p[i] == ' ' || p[i] == '\t') {
+		i++
+	}
+	if i >= 4 {
+		// Deep indentation: never a fence or a taught tag line (CommonMark
+		// treats 4+ spaces as code). Release the line as ordinary content.
+		return s.emitThroughNewline(out)
+	}
+	if i == len(p) {
+		return false // still only indentation — hold
+	}
+	switch c := p[i]; {
+	case c == '\n':
+		return s.emitThroughNewline(out)
+	case c == '\r':
+		if len(p) < i+2 {
+			return false // wait for the potential '\n' of CRLF
+		}
+		return s.emitThroughNewline(out)
+	case c == '`' || c == '~':
+		if len(p) < i+3 {
+			return false
+		}
+		if p[i] == p[i+1] && p[i+1] == p[i+2] {
+			tok := strings.Repeat(string(c), 3)
+			out.WriteString(p[:i+3])
+			s.pending = p[i+3:]
+			if s.fence == "" {
+				s.fence = tok
+			} else if s.fence == tok {
+				s.fence = ""
+			}
+			s.lineStart = false
+			s.lineHasText = true
+			return true
+		}
+		return s.emitThroughNewline(out)
+	case c == '<' && s.prevBlank && s.fence == "":
+		name, maybe := scrubCandidatePrefix(p[i:])
+		if maybe {
+			return false
+		}
+		if name == "" {
+			return s.emitThroughNewline(out)
+		}
+		after := i + 1 + len(name) + 1 // index just past '>'
+		if after >= len(p) {
+			return false // need the byte after '>' to tell "<summary>" from "<summary>x"
+		}
+		rest := -1
+		switch p[after] {
+		case '\n':
+			rest = after + 1
+		case '\r':
+			if after+1 >= len(p) {
+				return false
+			}
+			if p[after+1] != '\n' {
+				return s.emitThroughNewline(out)
+			}
+			rest = after + 2
+		default:
+			return s.emitThroughNewline(out)
+		}
+		s.pending = p[rest:]
+		s.inBlock = true
+		s.blockName = name
+		s.blockOpen = p[:rest]
+		s.lineStart = true
+		s.prevBlank = true
+		s.lineHasText = false
+		return true
+	default:
+		return s.emitThroughNewline(out)
+	}
+}
+
+// consumeBlock looks for the end of the held block. The block closes on a line
+// that is exactly "</name>", or on a line ending with "</name>" (that line's
+// leading text is kept, only the tag is dropped). Anything past the hold cap is
+// released verbatim — fail-open, never truncate.
+func (s *thoughtTagScrubber) consumeBlock(out *strings.Builder) bool {
+	closeTag := "</" + s.blockName + ">"
+	off := 0
+	for {
+		nl := strings.IndexByte(s.pending[off:], '\n')
+		if nl < 0 {
+			break
+		}
+		line := s.pending[off : off+nl]
+		trimmed := strings.TrimRight(line, " \t\r")
+		if trimmed == closeTag {
+			s.pending = s.pending[off+nl+1:]
+			s.endBlock()
+			return true
+		}
+		if strings.HasSuffix(trimmed, closeTag) {
+			prefix := trimmed[:len(trimmed)-len(closeTag)]
+			out.WriteString(prefix)
+			out.WriteByte('\n')
+			s.pending = s.pending[off+nl+1:]
+			s.endBlock()
+			if strings.TrimSpace(prefix) != "" {
+				s.lineHasText = true
+				s.prevBlank = false
+			}
+			return true
+		}
+		off += nl + 1
+	}
+	if len(s.pending) > midBlockHoldLimit {
+		out.WriteString(s.blockOpen)
+		out.WriteString(s.pending)
+		s.pending = ""
+		s.blockOpen = ""
+		s.inBlock = false
+		s.blockName = ""
+		s.lineStart = false
+		s.lineHasText = true
+		s.prevBlank = false
+	}
+	return false
+}
+
+func (s *thoughtTagScrubber) endBlock() {
+	s.inBlock = false
+	s.blockName = ""
+	s.blockOpen = ""
+	s.scrubbed = true
+	s.lineStart = true
+	s.prevBlank = true
+	s.lineHasText = false
+}
+
+// scrubCandidatePrefix inspects the start of a line and reports whether it
+// opens one of the scrub tags. maybe=true means more bytes are needed.
+func scrubCandidatePrefix(s string) (name string, maybe bool) {
+	i := 0
+	for i < len(s) && i < 3 && s[i] == ' ' {
+		i++
+	}
+	if i == len(s) {
+		return "", true // indentation so far
+	}
+	if s[i] != '<' {
+		return "", false
+	}
+	body := s[i+1:]
+	for _, t := range scrubTagNames {
+		if strings.HasPrefix(body, t) {
+			if len(body) > len(t) {
+				if body[len(t)] == '>' {
+					return t, false
+				}
+				continue
+			}
+			return "", true // '>' byte still pending
+		}
+		if len(body) < len(t) && strings.HasPrefix(t, body) {
+			return "", true // "<su" is a prefix of "summary"
+		}
+	}
+	return "", false
 }
 
 // scrubTagBlocksOneShot is the non-stream variant: scrub a complete content

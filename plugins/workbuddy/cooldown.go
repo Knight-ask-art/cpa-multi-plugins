@@ -314,15 +314,26 @@ func recordUpstreamFailure(authID string, sa *storedAuth, model string, status i
 	}
 	if status == http.StatusTooManyRequests || isSoftRateLimit(status, body) {
 		markModelCooldown(authID, model, cooldownReasonRateLimit)
+		// #59: the account-level 429 family is also the opt-in quota-lane
+		// switch trigger — sticky, persisted, CN-realm only, capped per day.
+		// 6004 (model-scoped) returned early above and never reaches here; a
+		// model-scoped limit must not flip an account-scoped lane.
+		maybeSwitchIdentityFamily(authID, sa)
 		return
 	}
 	// Daily-allowance wording (issue #35 supplementary tier, v0.9.58): the
 	// natural reset is the next UTC+8 midnight. A declared reset instant in
 	// the payload ("将在 … 重置") wins when parsable.
 	if isDailyQuotaFrame(body) {
-		until, ok := parseRateLimitResetAt(body)
+		// Both branches must read the same clock: the declared-instant parse
+		// is validated against `now` (a declared reset that already passed is
+		// discarded), so it has to see the same instant the fallback uses.
+		// Identical to the real clock in production; keeps the frozen-clock
+		// cooldown tests deterministic instead of decaying with wall time.
+		now := cooldownNowFn()
+		until, ok := parseRateLimitResetAtFrom(body, now)
 		if !ok {
-			until = nextDailyResetUTC8(cooldownNowFn())
+			until = nextDailyResetUTC8(now)
 		}
 		markModelCooldownUntil(authID, model, cooldownReasonDailyQuota, until)
 		return

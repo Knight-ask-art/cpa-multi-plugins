@@ -370,3 +370,128 @@ func TestIssue30_TaughtTagRunNeverReachesClient(t *testing.T) {
 		}
 	}
 }
+
+// --- 0.9.59: mid-content / trailing tag blocks -----------------------------
+//
+// Issue #30 follow-up: deepseek-v4.1-flash also emits a taught tag block
+// AFTER a long answer ("一大段文字然后出现标签<summary>"). These tests pin the
+// conservative mid-content rule: only a standalone opening line, following a
+// blank line and outside a code fence, opens a strippable block; everything
+// else (inline tags, HTML details/summary, fenced samples, indented code)
+// stays byte-for-byte.
+
+func TestMidScrub_TrailingBlockStripped(t *testing.T) {
+	in := "Here is the answer.\n\n<summary>\nfinal thoughts\n</summary>\n"
+	if got := feedAll(t, []string{in}); got != "Here is the answer.\n\n" {
+		t.Fatalf("trailing block not stripped: %q", got)
+	}
+}
+
+func TestMidScrub_TrailingBlockByteByByte(t *testing.T) {
+	in := "Answer text.\n\n<thought>\nsecret\n</thought>\nDone."
+	want := "Answer text.\n\nDone."
+	var frags []string
+	for i := 0; i < len(in); i++ {
+		frags = append(frags, in[i:i+1])
+	}
+	if got := feedAll(t, frags); got != want {
+		t.Fatalf("byte-by-byte trailing block: got %q want %q", got, want)
+	}
+}
+
+func TestMidScrub_TrailingBlockRandomSplits(t *testing.T) {
+	in := "line one\nline two\n\n<analysis>\nhidden\n</analysis>\n\n<summary>\nalso hidden\n</summary>\nend"
+	want := "line one\nline two\n\n\nend"
+	seed := uint32(7)
+	next := func(n int) int {
+		seed = seed*1664525 + 1013904223
+		return int(seed>>16) % n
+	}
+	for round := 0; round < 50; round++ {
+		var frags []string
+		rest := in
+		for len(rest) > 0 {
+			n := next(len(rest)) + 1
+			if n > len(rest) {
+				n = len(rest)
+			}
+			frags = append(frags, rest[:n])
+			rest = rest[n:]
+		}
+		if got := feedAll(t, frags); got != want {
+			t.Fatalf("round %d: got %q want %q", round, got, want)
+		}
+	}
+}
+
+func TestMidScrub_ClosingLinePrefixKept(t *testing.T) {
+	in := "A\n\n<summary>\nbody\ntail</summary>\nend"
+	if got := feedAll(t, []string{in}); got != "A\n\ntail\nend" {
+		t.Fatalf("closing-line prefix must survive: %q", got)
+	}
+}
+
+func TestMidScrub_RequiresBlankLineBeforeBlock(t *testing.T) {
+	// Directly under real content the tag is not a standalone block — leave
+	// the model's text alone (fail-open).
+	in := "A\n<summary>\nbody\n</summary>\nB"
+	if got := feedAll(t, []string{in}); got != in {
+		t.Fatalf("block without a preceding blank line was touched: %q", got)
+	}
+}
+
+func TestMidScrub_SingleLineSummaryUntouched(t *testing.T) {
+	for _, in := range []string{
+		"A\n\n<summary>More</summary>\nB",
+		"A\n\n<details>\n<summary>More</summary>\nbody\n</details>",
+		"A\n\nSee <summary>inline</summary> here",
+	} {
+		if got := feedAll(t, []string{in}); got != in {
+			t.Fatalf("legit summary modified: %q -> %q", in, got)
+		}
+	}
+}
+
+func TestMidScrub_FencedBlockUntouched(t *testing.T) {
+	in := "Example:\n\n```html\n<summary>\nraw sample\n</summary>\n```\nDone."
+	if got := feedAll(t, []string{in}); got != in {
+		t.Fatalf("fenced block was modified: %q", got)
+	}
+	in2 := "Example:\n\n~~~\n<thought>\nx\n</thought>\n~~~\ntail"
+	if got := feedAll(t, []string{in2}); got != in2 {
+		t.Fatalf("tilde fence was modified: %q", got)
+	}
+}
+
+func TestMidScrub_UnterminatedTailFailOpen(t *testing.T) {
+	in := "Answer.\n\n<summary>\nbody that never closes"
+	got := feedAll(t, []string{in})
+	if got != in {
+		t.Fatalf("unterminated tail must flush verbatim: %q", got)
+	}
+}
+
+func TestMidScrub_BlockHoldCapFailOpen(t *testing.T) {
+	in := "Answer.\n\n<summary>\n" + strings.Repeat("x", midBlockHoldLimit+64)
+	got := feedAll(t, []string{in})
+	if got != in {
+		t.Fatalf("over-cap block body must be released verbatim (got %d bytes, want %d)", len(got), len(in))
+	}
+}
+
+func TestMidScrub_DoesNotDelayPlainText(t *testing.T) {
+	s := newThoughtTagScrubber()
+	_ = s.feed("First answer line.\n\n")
+	para := "a long paragraph with no trailing newline"
+	if out := s.feed(para); out != para {
+		t.Fatalf("plain text after a blank line must stream immediately: %q", out)
+	}
+}
+
+func TestMidScrub_TaughtTagFirstStillLeading(t *testing.T) {
+	// No regression of the leading rule: the very first run is stripped too.
+	in := "<thought>a</thought>\n\nAnswer.\n\n<summary>\nb\n</summary>\n"
+	if got := feedAll(t, []string{in}); got != "\n\nAnswer.\n\n" {
+		t.Fatalf("leading+trailing strip: %q", got)
+	}
+}

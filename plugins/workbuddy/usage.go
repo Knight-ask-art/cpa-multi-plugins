@@ -185,27 +185,42 @@ func usageDetailFromMap(m map[string]any) usage.Detail {
 		return usage.Detail{}
 	}
 	num := func(keys ...string) int64 {
+		// First POSITIVE value wins: the Intl gateway carries the foreign
+		// cache keys alongside a hard-coded 0 (see the v0.9.61 note below),
+		// so an empty/zero key must not shadow the populated one.
+		var zero int64
 		for _, k := range keys {
 			if v, ok := m[k]; ok {
 				switch n := v.(type) {
 				case float64:
-					return int64(n)
+					if n > 0 {
+						return int64(n)
+					}
 				case int64:
-					return n
+					if n > 0 {
+						return n
+					}
 				case json.Number:
-					i, _ := n.Int64()
-					return i
+					if i, err := n.Int64(); err == nil && i > 0 {
+						return i
+					}
 				}
 			}
 		}
-		return 0
+		return zero
 	}
+	// v0.9.61: the Intl gateway reports cache hits ONLY as
+	// prompt_cache_hit_tokens (plus prompt_cache_miss_tokens); its
+	// cached_tokens / cache_read_input_tokens siblings are hard-coded 0, so
+	// reading them alone surfaced "0 缓存" on a warm prefix. CN and the
+	// OpenAI-shaped realms fill cached_tokens instead — every key below is
+	// simply absent elsewhere, which num() tolerates.
 	d := usage.Detail{
 		InputTokens:     num("prompt_tokens", "input_tokens"),
 		OutputTokens:    num("completion_tokens", "output_tokens"),
 		TotalTokens:     num("total_tokens"),
-		CachedTokens:    num("cached_tokens"),
-		CacheReadTokens: num("cache_read_input_tokens"),
+		CachedTokens:    num("cached_tokens", "prompt_cache_hit_tokens"),
+		CacheReadTokens: num("cache_read_input_tokens", "prompt_cache_hit_tokens"),
 	}
 	if ct, ok := m["completion_tokens_details"].(map[string]any); ok {
 		if v, ok2 := ct["reasoning_tokens"].(float64); ok2 {

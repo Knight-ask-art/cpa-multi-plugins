@@ -85,6 +85,14 @@ func isHardCreditError(status int, body string) bool {
 		return true
 	}
 	lower := strings.ToLower(body)
+	// 0.8.68 (upstream #62): the provider's workspace allocation limit does
+	// not establish that the Qoder account has run out of credits — it is a
+	// per-workspace cap, and cooling the credential for it strands a healthy
+	// account. Checked before the marker table because "quota exceeded" is a
+	// member of that table.
+	if strings.Contains(lower, "workspace allocated quota exceeded") {
+		return false
+	}
 	for _, m := range hardCreditMarkers {
 		if strings.Contains(lower, strings.ToLower(m)) {
 			return true
@@ -239,6 +247,14 @@ func emptyStreamError() error {
 	return fmt.Errorf("empty_stream: qoder upstream closed before a completion payload (unexpected EOF)")
 }
 
+// truncatedStreamError is the half-answer twin of emptyStreamError: the upstream
+// delivered payload frames and then stopped without a finish_reason or [DONE]
+// sentinel, so the client holds a partial answer. Same transport-lifecycle
+// wording on purpose — an upstream cut must not cool the credential.
+func truncatedStreamError() error {
+	return fmt.Errorf("truncated_stream: qoder upstream ended without finish_reason (unexpected EOF)")
+}
+
 // upstreamReadError renders a mid-stream read failure with the same
 // transport-lifecycle classification as emptyStreamError.
 func upstreamReadError(err error) error {
@@ -368,15 +384,17 @@ func displayNoteWithPrev(sa *storedAuth, cr *creditsSummary, disabled bool, prev
 	return note
 }
 
-// labelForAuth adds [CN] for host labels.
+// labelForAuth adds the account's realm tag for host labels. 0.8.66: the tag
+// used to be a hardcoded "CN" (the pre-merge plugin era tautology), so every
+// intl account rendered as [CN] in the host's auth list.
 func labelForAuth(sa *storedAuth) string {
 	base := "QoderWork"
 	if sa != nil && strings.TrimSpace(sa.Account.Nickname) != "" {
 		base = strings.TrimSpace(sa.Account.Nickname)
 	}
 	tag := "CN"
-	if "cn" == "global" {
-		tag = "CN"
+	if sa != nil && authRegion(sa) == regionIntl {
+		tag = "Intl"
 	}
 	return base + " [" + tag + "]"
 }

@@ -138,8 +138,8 @@ func TestRecordPlaneFallbackCounts(t *testing.T) {
 // mutation must be able to drop one account without disturbing the others.
 func TestClearStartPlane(t *testing.T) {
 	resetStartPlane(t)
-	harvestStartPlaneCapabilities("uid-a", []zcodeBalance{{Capabilities: []string{"model:glm-5.3-flash"}}})
-	harvestStartPlaneCapabilities("uid-b", []zcodeBalance{{Capabilities: []string{"model:glm-5.2"}}})
+	harvestStartPlaneCapabilities("uid-a", []zcodeBalance{{Capabilities: []string{"model:glm-5.3-flash"}}}, nil, 1e12)
+	harvestStartPlaneCapabilities("uid-b", []zcodeBalance{{Capabilities: []string{"model:glm-5.2"}}}, nil, 1e12)
 
 	sa := testAuthWithUID("uid-a")
 	if !modelRidesStartPlane(sa, "glm-5.3-flash") {
@@ -212,7 +212,7 @@ func TestRouteForStampsPlaneOnEntitlementOverride(t *testing.T) {
 		Auth:    zcodeTokens{AccessToken: "a.b", JWT: "j", Provider: providerZai, Plan: planCoding},
 		Account: zcodeAccount{UID: "uid-ovr"},
 	}
-	harvestStartPlaneCapabilities("uid-ovr", []zcodeBalance{{Capabilities: []string{"model:glm-5.3-flash"}}})
+	harvestStartPlaneCapabilities("uid-ovr", []zcodeBalance{{Capabilities: []string{"model:glm-5.3-flash"}}}, nil, 1e12)
 
 	if got := routeFor(sa, "glm-5.3-flash").plane; got != planeJWTAnthropic {
 		t.Fatalf("entitlement-override route = %q, want %q", got, planeJWTAnthropic)

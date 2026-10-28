@@ -52,18 +52,25 @@ import (
 )
 
 const (
-	// umidRegistryURLDefault is the official npm registry location of the
-	// CLI package that embeds the identity bridge components.
-	umidRegistryURLDefault = "https://registry.npmjs.org/@qoder-ai/qodercli"
-	umidBundleMember       = "package/bundle/qoder-worker-runtime.mjs"
-	umidBlobMinChars       = 4000
-	umidBlobSizeMin        = 400 * 1024
-	umidBlobSizeMax        = 2 * 1024 * 1024
-	umidTarballCap         = 80 << 20
-	umidBundleCap          = 64 << 20
-	umidFetchTimeout       = 120 * time.Second
-	umidRetryCooldown      = 6 * time.Hour
-	umidProvisionerUAT     = "cpa-multi-plugins qoder umid-provision"
+	// umidRegistryBaseDefault is the official npm registry base. The region's
+	// package document path is appended (0.8.67): intl keeps
+	// @qoder-ai/qodercli; CN provisions @qodercn-ai/qoderclicn — Qoder CN's own
+	// CLI. Both packages embed a byte-identical bridge (linux-x64 sha256
+	// e30b307e…, verified 2026-10-23 against both 1.1.77 tarballs; same member
+	// package/bundle/qoder-worker-runtime.mjs), so the split mirrors which
+	// client a CN deployment would itself have used.
+	umidRegistryBaseDefault = "https://registry.npmjs.org"
+	umidPkgIntl             = "/@qoder-ai/qodercli"
+	umidPkgCN               = "/@qodercn-ai/qoderclicn"
+	umidBundleMember        = "package/bundle/qoder-worker-runtime.mjs"
+	umidBlobMinChars        = 4000
+	umidBlobSizeMin         = 400 * 1024
+	umidBlobSizeMax         = 2 * 1024 * 1024
+	umidTarballCap          = 80 << 20
+	umidBundleCap           = 64 << 20
+	umidFetchTimeout        = 120 * time.Second
+	umidRetryCooldown       = 6 * time.Hour
+	umidProvisionerUAT      = "cpa-multi-plugins qoder umid-provision"
 
 	// v0.8.67: the official bridge is two files. runtime-info.exe loads its
 	// sibling sgsdk.dll (the Alibaba UMID SDK) at startup; without it the
@@ -76,18 +83,21 @@ const (
 )
 
 var (
-	// umidRegistryURL is a var so tests can point it at a stub server.
-	umidRegistryURL = umidRegistryURLDefault
+	// umidRegistryURL is the registry BASE (a var so tests can point it at a
+	// stub server); the region's package path is appended per request.
+	umidRegistryURL = umidRegistryURLFromEnv()
 
 	// umidProvisionRunMu serializes provisioning attempts across regions/
 	// goroutines; umidProvisionStateMu guards the cached outcome below.
 	umidProvisionRunMu sync.Mutex
 
 	umidProvisionStateMu sync.Mutex
-	umidProvisionPath    string    // last successful install (process cache)
-	umidProvisionErr     string    // last failure text ("" when none)
-	umidProvisionAt      time.Time // last attempt (cooldown anchor)
-	umidRepairErr        string    // last bridge verification/repair failure
+	// per-region process cache (0.8.67: CN and intl provision from different
+	// npm packages and must not share cooldowns or installs)
+	umidProvisionPath = map[string]string{}    // last successful install per region
+	umidProvisionErr  = map[string]string{}    // last failure text per region ("" when none)
+	umidProvisionAt   = map[string]time.Time{} // last attempt per region (cooldown anchor)
+	umidRepairErr     string                   // last bridge verification/repair failure
 
 	// umidBridgeProbeMu tracks the one-time health check of a bridge found on
 	// disk (probed) and whether it is unusable and needs re-provisioning
@@ -115,8 +125,20 @@ func umidProvisionEnabled() bool {
 	return true
 }
 
-// umidProvisionDir is where the plugin keeps its self-provisioned bridge.
-func umidProvisionDir() string {
+// umidProvisionDir is where the plugin keeps its self-provisioned bridge for
+// one region. 0.8.67: CN and intl provision from different npm packages, so
+// their installs live apart and neither can shadow the other.
+func umidProvisionDir(region string) string {
+	sub := "intl"
+	if normalizeRegion(region) == regionCN {
+		sub = "cn"
+	}
+	return filepath.Join(umidProvisionRoot(), sub)
+}
+
+// umidProvisionRoot is the plugin's state root (the parent of the per-region
+// bridge dirs).
+func umidProvisionRoot() string {
 	if umidStateDirOverride != nil {
 		return umidStateDirOverride()
 	}
@@ -127,36 +149,62 @@ func umidProvisionDir() string {
 	return filepath.Join(home, ".cpa-multi-plugins", "umid")
 }
 
-func umidProvisionedExePath() string {
+func umidProvisionedExePath(region string) string {
 	name := "runtime-info"
 	if runtime.GOOS == "windows" {
 		name = "runtime-info.exe"
 	}
-	return filepath.Join(umidProvisionDir(), name)
+	return filepath.Join(umidProvisionDir(region), name)
 }
 
-// umidProvisionLastError returns the last provisioning failure, if any.
-func umidProvisionLastError() string {
+// umidProvisionLastError returns the last provisioning failure for one
+// region, if any.
+func umidProvisionLastError(region string) string {
 	umidProvisionStateMu.Lock()
 	defer umidProvisionStateMu.Unlock()
-	return umidProvisionErr
+	return umidProvisionErr[region]
+}
+
+// umidRegistryURLFromEnv resolves QD_UMID_REGISTRY: a registry BASE whose
+// package document path mirrors npm's — <base>/@qoder-ai/qodercli (intl) or
+// <base>/@qodercn-ai/qoderclicn (CN). Trailing slashes are trimmed; an empty
+// value keeps the official registry. Networks that cannot reach
+// registry.npmjs.org point this at a mirror such as registry.npmmirror.com.
+func umidRegistryURLFromEnv() string {
+	v := strings.TrimRight(strings.TrimSpace(os.Getenv("QD_UMID_REGISTRY")), "/")
+	if v == "" {
+		return umidRegistryBaseDefault
+	}
+	if !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
+		v = "https://" + v
+	}
+	return v
+}
+
+// umidPackageDocURL builds the region's package document URL.
+func umidPackageDocURL(region string) string {
+	pkg := umidPkgIntl
+	if normalizeRegion(region) == regionCN {
+		pkg = umidPkgCN
+	}
+	return strings.TrimRight(umidRegistryURL, "/") + pkg
 }
 
 // provisionedRuntimeInfo returns the plugin-managed official bridge,
 // provisioning it on first use, or "" when unavailable (derived fallback
 // stays in charge). Cached on disk forever and in-process for the lifetime;
 // failed attempts retry after umidRetryCooldown.
-func provisionedRuntimeInfo() string {
+func provisionedRuntimeInfo(region string) string {
 	if !umidProvisionEnabled() {
 		return ""
 	}
 	umidProvisionStateMu.Lock()
-	p := umidProvisionPath
+	p := umidProvisionPath[region]
 	umidProvisionStateMu.Unlock()
 	if p != "" {
 		return p
 	}
-	disk := umidProvisionedExePath()
+	disk := umidProvisionedExePath(region)
 	if st, err := os.Stat(disk); err == nil && !st.IsDir() && st.Size() > umidBlobSizeMin {
 		// v0.8.67: a provisioned bridge is only usable together with its
 		// sgsdk.dll. Health-check once per process; on failure try to repair
@@ -167,11 +215,11 @@ func provisionedRuntimeInfo() string {
 		umidProvisionRunMu.Unlock()
 		if !probed {
 			uid := umidProbeUID()
-			exe, ok := ensureProvisionedBridgeVerified(uid)
+			exe, ok := ensureProvisionedBridgeVerified(uid, region)
 			umidProvisionRunMu.Lock()
 			if ok {
 				umidProvisionStateMu.Lock()
-				umidProvisionPath = exe
+				umidProvisionPath[region] = exe
 				umidProvisionStateMu.Unlock()
 			} else {
 				// The pair cannot be repaired from disk; drop the cached
@@ -191,7 +239,7 @@ func provisionedRuntimeInfo() string {
 		umidProvisionRunMu.Unlock()
 		if !legacy {
 			umidProvisionStateMu.Lock()
-			umidProvisionPath = disk
+			umidProvisionPath[region] = disk
 			umidProvisionStateMu.Unlock()
 			return disk
 		}
@@ -202,33 +250,33 @@ func provisionedRuntimeInfo() string {
 	// re-check under the run lock: a concurrent attempt may have finished
 	if st, err := os.Stat(disk); err == nil && !st.IsDir() && st.Size() > umidBlobSizeMin && !umidBridgeProbeMu.legacy {
 		umidProvisionStateMu.Lock()
-		umidProvisionPath = disk
-		umidProvisionErr = ""
+		umidProvisionPath[region] = disk
+		umidProvisionErr[region] = ""
 		umidProvisionStateMu.Unlock()
 		return disk
 	}
 	umidProvisionStateMu.Lock()
-	if !umidProvisionAt.IsZero() && time.Since(umidProvisionAt) < umidRetryCooldown {
+	if at := umidProvisionAt[region]; !at.IsZero() && time.Since(at) < umidRetryCooldown {
 		umidProvisionStateMu.Unlock()
 		return ""
 	}
 	umidProvisionStateMu.Unlock()
 
-	exe, err := provisionUmidBridge()
+	exe, err := provisionUmidBridge(region)
 	umidProvisionStateMu.Lock()
-	umidProvisionAt = time.Now()
+	umidProvisionAt[region] = time.Now()
 	if err == nil {
 		// Provisioning itself is not proof the pair runs: verify before
 		// handing the bridge to the identity chain.
-		if umidBridgeWorks(exe, umidProbeUID()) {
-			umidProvisionErr = ""
-			umidProvisionPath = exe
+		if umidBridgeWorks(exe, umidProbeUID(), region) {
+			umidProvisionErr[region] = ""
+			umidProvisionPath[region] = exe
 			umidProvisionStateMu.Unlock()
 			return exe
 		}
 		err = fmt.Errorf("provisioned bridge does not run (companion %s missing or wrong)", umidSdkName)
 	}
-	umidProvisionErr = err.Error()
+	umidProvisionErr[region] = err.Error()
 	umidProvisionStateMu.Unlock()
 	return ""
 }
@@ -514,8 +562,8 @@ func umidRepairLastError() string {
 }
 
 // umidSdkPath is the companion DLL the bridge loads from its own directory.
-func umidSdkPath() string {
-	return filepath.Join(umidProvisionDir(), umidSdkName)
+func umidSdkPath(region string) string {
+	return filepath.Join(umidProvisionDir(region), umidSdkName)
 }
 
 // umidBridgeWorks runs the bridge with the official stdin dialect and reports
@@ -525,8 +573,8 @@ func umidSdkPath() string {
 // attempt — the file is installed, yet every request silently falls back to
 // the simulated identity. Health-checking the pair turns that into a state the
 // plugin can repair.
-func umidBridgeWorks(exe, uid string) bool {
-	data := runRuntimeInfo(exe, uid)
+func umidBridgeWorks(exe, uid, region string) bool {
+	data := runRuntimeInfo(exe, uid, region)
 	if data == nil {
 		return false
 	}
@@ -658,12 +706,12 @@ func fileSha256(path string) (string, error) {
 // broken (missing/incorrect DLL) is repaired from a verified official copy
 // when one exists; otherwise it reports false so the caller falls back to the
 // simulated identity instead of silently sending a broken one.
-func ensureProvisionedBridgeVerified(uid string) (string, bool) {
-	exe := umidProvisionedExePath()
+func ensureProvisionedBridgeVerified(uid, region string) (string, bool) {
+	exe := umidProvisionedExePath(region)
 	if _, err := os.Stat(exe); err != nil {
 		return "", false
 	}
-	if umidBridgeWorks(exe, uid) {
+	if umidBridgeWorks(exe, uid, region) {
 		return exe, true
 	}
 	dll, ok := findVerifiedRuntimeInfo(exe)
@@ -671,24 +719,24 @@ func ensureProvisionedBridgeVerified(uid string) (string, bool) {
 		recordUmidRepairError("verified official copy not found (no runtime-info + " + umidSdkName + " pair on disk)")
 		return "", false
 	}
-	if err := copyFileAtomic(dll, umidSdkPath()); err != nil {
+	if err := copyFileAtomic(dll, umidSdkPath(region)); err != nil {
 		recordUmidRepairError("install " + umidSdkName + ": " + err.Error())
 		return "", false
 	}
 	recordUmidRepairError("")
-	if umidBridgeWorks(exe, uid) {
+	if umidBridgeWorks(exe, uid, region) {
 		return exe, true
 	}
 	return "", false
 }
 
 // installUmidBridge atomically writes the component and marks it executable.
-func installUmidBridge(data []byte) (string, error) {
-	dir := umidProvisionDir()
+func installUmidBridge(data []byte, region string) (string, error) {
+	dir := umidProvisionDir(region)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	target := umidProvisionedExePath()
+	target := umidProvisionedExePath(region)
 	tmp := target + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o755); err != nil {
 		return "", err
@@ -705,12 +753,12 @@ func installUmidBridge(data []byte) (string, error) {
 }
 
 // provisionUmidBridge runs the full extraction pipeline once.
-func provisionUmidBridge() (string, error) {
+func provisionUmidBridge(region string) (string, error) {
 	want := umidBlobLabelFor(runtime.GOOS, runtime.GOARCH)
 	if want == "" {
 		return "", fmt.Errorf("no official identity bridge component for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
-	metaBody, err := umidHTTPFetch(umidRegistryURL, umidFetchTimeout)
+	metaBody, err := umidHTTPFetch(umidPackageDocURL(region), umidFetchTimeout)
 	if err != nil {
 		return "", fmt.Errorf("npm registry: %w", err)
 	}
@@ -734,7 +782,7 @@ func provisionUmidBridge() (string, error) {
 	if blob == nil {
 		return "", fmt.Errorf("official bundle carries no %s component", want)
 	}
-	exe, err := installUmidBridge(blob)
+	exe, err := installUmidBridge(blob, region)
 	if err != nil {
 		return "", err
 	}
@@ -744,7 +792,7 @@ func provisionUmidBridge() (string, error) {
 	// the companion when the bundle carries one; a bundle without it leaves
 	// the bridge unverifiable and provisionedRuntimeInfo reports it.
 	if sdk := selectUmidSdkBlob(blobs, runtime.GOOS, runtime.GOARCH); sdk != nil {
-		if err := installUmidSdkBridge(sdk); err != nil {
+		if err := installUmidSdkBridge(sdk, region); err != nil {
 			return "", fmt.Errorf("install %s: %w", umidSdkName, err)
 		}
 	}
@@ -752,12 +800,12 @@ func provisionUmidBridge() (string, error) {
 }
 
 // installUmidSdkBridge atomically writes the companion DLL next to the bridge.
-func installUmidSdkBridge(data []byte) error {
-	dir := umidProvisionDir()
+func installUmidSdkBridge(data []byte, region string) error {
+	dir := umidProvisionDir(region)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	target := umidSdkPath()
+	target := umidSdkPath(region)
 	tmp := target + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o755); err != nil {
 		return err

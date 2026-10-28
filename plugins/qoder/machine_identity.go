@@ -123,15 +123,33 @@ const machineIdentityTTL = 30 * time.Minute
 // takes ~3.7s in the hub capture; 25s leaves generous headroom.
 const runtimeInfoTimeout = 25 * time.Second
 
+// runtimeInfoEnvironment is the region's bridge dialect selector (0.8.67,
+// magpie 0.2.30 forensics cross-verified empirically 2026-10-23): Qoder CN's
+// desktop 0.4.9 passes `regionCode === "global" ? 3 : 0` → 0, and its CLI
+// (qoderclicn 1.1.64+) uses UMID environment ONLINE = 0; the international
+// clients use 3 (US_ONLINE). The hub capture's `prod` also works (live-verified
+// 0.8.60 Intl) — the binary accepts all three and emits the same P1gA/91/00
+// shape (sandbox-verified against the CN CLI 1.1.77 bundle's bridge: args 0, 3
+// and prod all exit 0 with well-formed identities) — but 0/3 are the clients'
+// own values, so those we send.
+func runtimeInfoEnvironment(region string) string {
+	if normalizeRegion(region) == regionCN {
+		return "0"
+	}
+	return "3"
+}
+
 // runtimeInfoArgs returns the official spawn dialect for one GOOS (client
 // bundle, function IUt): win32/darwin get [env, --account-stdin] plus the
 // account JSON on stdin; linux gets [env] and stdin is ignored. The bool
-// reports whether stdin carries the account payload.
-func runtimeInfoArgs(goos string) ([]string, bool) {
+// reports whether stdin carries the account payload. <env> is the region's
+// selector (see runtimeInfoEnvironment).
+func runtimeInfoArgs(goos, region string) ([]string, bool) {
+	env := runtimeInfoEnvironment(region)
 	if goos == "windows" || goos == "darwin" {
-		return []string{"prod", "--account-stdin"}, true
+		return []string{env, "--account-stdin"}, true
 	}
-	return []string{"prod"}, false
+	return []string{env}, false
 }
 
 // identitySourceNative is the Source value the official bridge produces.
@@ -204,23 +222,23 @@ func machineIdentityFor(region, uid string, force bool) machineIdentity {
 // provisioned official bridge the row appeared and the claim granted +100.
 func computeMachineIdentity(region, uid string) machineIdentity {
 	if exe := runtimeInfoExePath(region); exe != "" {
-		if id := nativeMachineIdentityFrom(exe, uid); id != nil {
-			logIdentitySource("operator bridge", exe, "runtime-info")
+		if id := nativeMachineIdentityFrom(exe, uid, region); id != nil {
+			logIdentitySource("operator bridge", exe, "runtime-info", region)
 			return *id
 		}
 		// v0.8.67: a found-but-failing bridge (most often the client install
 		// without its sgsdk.dll companion) must not fail silently into the
 		// simulated path — say so once per source.
-		logIdentitySource("operator bridge", exe, "failed")
+		logIdentitySource("operator bridge", exe, "failed", region)
 	}
-	if exe := provisionedRuntimeInfo(); exe != "" {
-		if id := nativeMachineIdentityFrom(exe, uid); id != nil {
-			logIdentitySource("provisioned npm bridge", exe, "runtime-info")
+	if exe := provisionedRuntimeInfo(region); exe != "" {
+		if id := nativeMachineIdentityFrom(exe, uid, region); id != nil {
+			logIdentitySource("provisioned npm bridge", exe, "runtime-info", region)
 			return *id
 		}
-		logIdentitySource("provisioned npm bridge", exe, "failed")
+		logIdentitySource("provisioned npm bridge", exe, "failed", region)
 	}
-	logIdentitySource("", "", "derived")
+	logIdentitySource("", "", "derived", region)
 	return derivedMachineIdentity(uid)
 }
 
@@ -229,7 +247,7 @@ func computeMachineIdentity(region, uid string) machineIdentity {
 // unconditional log would flood the host log.
 var identitySourceLogOnce sync.Map
 
-func logIdentitySource(kind, exe, result string) {
+func logIdentitySource(kind, exe, result, region string) {
 	key := kind + "|" + result
 	if _, loaded := identitySourceLogOnce.LoadOrStore(key, true); loaded {
 		return
@@ -241,7 +259,7 @@ func logIdentitySource(kind, exe, result string) {
 		log.Printf("qoder: machine identity: %s at %s did not answer — falling back", kind, exe)
 	default:
 		msg := "qoder: machine identity: simulated fallback"
-		if last := umidProvisionLastError(); last != "" {
+		if last := umidProvisionLastError(region); last != "" {
 			msg += " (bridge provisioning error: " + last + ")"
 		} else if rep := umidRepairLastError(); rep != "" {
 			msg += " (bridge repair: " + rep + ")"
@@ -253,8 +271,8 @@ func logIdentitySource(kind, exe, result string) {
 // nativeMachineIdentityFrom runs the official bridge once and maps its JSON
 // onto machineIdentity. Returns nil when anything is missing — a partial
 // identity is worse than an honest derivation.
-func nativeMachineIdentityFrom(exe, uid string) *machineIdentity {
-	data := runRuntimeInfo(exe, uid)
+func nativeMachineIdentityFrom(exe, uid, region string) *machineIdentity {
+	data := runRuntimeInfo(exe, uid, region)
 	if data == nil {
 		return nil
 	}
@@ -412,13 +430,14 @@ func strField(m map[string]any, key string) string {
 }
 
 // runRuntimeInfo spawns the official bridge with the client's per-platform
-// dialect (IUt): win32/darwin `runtime-info[.exe] prod --account-stdin` with
-// one JSON object on stdin, linux `runtime-info prod` with stdin closed —
-// first stdout line is the answer either way.
-func runRuntimeInfo(exe, uid string) map[string]any {
+// dialect (IUt + magpie 0.2.30): win32/darwin
+// `runtime-info[.exe] <env> --account-stdin` with one JSON object on stdin,
+// linux `runtime-info <env>` with stdin closed — first stdout line is the
+// answer either way. <env> is 0 for CN, 3 for international.
+func runRuntimeInfo(exe, uid, region string) map[string]any {
 	ctx, cancel := context.WithTimeout(context.Background(), runtimeInfoTimeout)
 	defer cancel()
-	args, withStdin := runtimeInfoArgs(runtime.GOOS)
+	args, withStdin := runtimeInfoArgs(runtime.GOOS, region)
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = filepath.Dir(exe)
 	if withStdin {

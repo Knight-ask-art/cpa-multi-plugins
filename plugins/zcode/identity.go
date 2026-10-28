@@ -293,23 +293,12 @@ func orUnknown(v string) string {
 }
 
 // detectOSRelease is the best-effort release string for X-Os-Version when
-// identity_os_version is not configured.
-//
-// Go has no portable equivalent of `uname -r`. On Linux
-// /proc/sys/kernel/osrelease is authoritative and always present on the server
-// deployments CPA targets. Windows and macOS have no dependency-free reading
-// path (Windows needs a registry walk, macOS a sysctl), so they return "" and
-// the header is omitted.
-//
-// That omission is honest but it IS a fingerprint difference: a real client on
-// those platforms reports a version, so this plugin running on Windows presents
-// X-Os-Category: windows with no X-Os-Version beside it. identity_os_version
-// closes it; the panel shows the effective value so the gap is visible rather
-// than silent.
-func detectOSRelease() string {
-	b, err := os.ReadFile("/proc/sys/kernel/osrelease")
-	if err != nil {
-		return ""
-	}
-	return normalizePrintableHeaderValue(string(b))
-}
+// identity_os_version is not configured. Since 0.2.4 it is defined per
+// platform (osrelease_linux.go / osrelease_darwin.go / osrelease_other.go) and
+// returns the kernel release the way Node's os.release() does — the value ZCode's
+// buildZCodeSourceHeadersFromContext puts in X-Os-Version: Linux reads
+// /proc/sys/kernel/osrelease, macOS the kern.osrelease sysctl, Windows returns
+// "" (the header is omitted). That omission IS a fingerprint difference: a real
+// client on Windows reports a version, so this plugin presents X-Os-Category:
+// windows with no X-Os-Version beside it. identity_os_version closes it; the
+// panel shows the effective value so the gap is visible rather than silent.

@@ -336,7 +336,7 @@ type registrationCapability struct {
 }
 
 // version is injected at build time via -ldflags "-X main.version=...".
-var version = "0.2.1"
+var version = "0.2.7"
 
 // coding-plane LLM upstream bases (see the consts block for why these are
 // vars: the e2e fallback tests repoint them at httptest servers).
@@ -383,7 +383,7 @@ func wbRegistration() registration {
 				{Name: "identity_os_version", Type: pluginapi.ConfigFieldTypeString, Description: "X-Os-Version. Default reads /proc/sys/kernel/osrelease, which exists only on Linux — on Windows/macOS the header is omitted unless set here, and a real client on those platforms does send one."},
 				{Name: "identity_release_channel", Type: pluginapi.ConfigFieldTypeString, Description: "X-Release-Channel (production | test). Default from the ZCODE_ENV env var."},
 				{Name: "identity_device_mid", Type: pluginapi.ConfigFieldTypeString, Description: "Device id given to NEW logins; empty (default) generates a fresh UUID per login. WARNING: one shared value makes every account look like the same machine, correlating accounts. Existing credentials are never rewritten."},
-				{Name: "identity_session_id", Type: pluginapi.ConfigFieldTypeString, Description: "Pins x-session-id. Empty (default) generates a fresh UUID per request. WARNING: a constant value across thousands of requests is a distinguisher no real client produces — use only to reproduce a specific capture. It also changes the V4 signature."},
+				{Name: "identity_session_id", Type: pluginapi.ConfigFieldTypeString, Description: "Pins x-session-id. Empty (default) names the conversation: a stable UUID derived from the first user message (BigModel prompt-cache key), device-derived fallback. WARNING: a constant value across thousands of requests is a distinguisher no real client produces — use only to reproduce a specific capture. It also changes the V4 signature."},
 				{Name: "identity_trace_id", Type: pluginapi.ConfigFieldTypeString, Description: "Pins x-zcode-trace-id. Empty (default) generates a fresh UUID per request. Same warning as identity_session_id."},
 				// Model namespace + mapping (model_policy.go). These change what
 				// names the catalog advertises, not which models are served.

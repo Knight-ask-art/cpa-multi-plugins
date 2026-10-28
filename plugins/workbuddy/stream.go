@@ -210,7 +210,7 @@ func emitChunks(sink streamSink, chunks [][]byte) error {
 // pump behaves exactly as it always has (in-band errors, no rollback). A nil
 // gate preserves the byte-for-byte pre-feature behavior, including emission
 // timing.
-func pumpUpstreamStream(httpReq *http.Request, cancel context.CancelFunc, streamID string, sseFramed bool, requestedModel, upstreamModel, authUID string, started time.Time, authID string, sa *storedAuth, gate *streamHeadGate) {
+func pumpUpstreamStream(httpReq *http.Request, buildReq func(*storedAuth) (*http.Request, error), cancel context.CancelFunc, streamID string, sseFramed bool, requestedModel, upstreamModel, authUID string, started time.Time, authID string, sa *storedAuth, gate *streamHeadGate) {
 	// Always close the host stream exactly once on every exit path.
 	closed := false
 	closeOnce := func() {
@@ -225,39 +225,90 @@ func pumpUpstreamStream(httpReq *http.Request, cancel context.CancelFunc, stream
 		defer cancel()
 	}
 
-	stream, statusCode, respHdr, err := hostHTTPDoStream(httpReq)
-	if err != nil {
-		publishUsage(requestedModel, upstreamModel, authUID, started, usage.Detail{}, true, 0, err.Error())
-		// The transport-level failure carries no upstream status; surface it to
-		// the hand-off as a plain pre-answer failure (status 0) so a stalled
-		// stream that errors before answering never opens the host stream.
-		// (Deliberately NOT tabled in cooldown.go: a transport hiccup says
-		// nothing about the pair — same reasoning as policy.go's
-		// transport-lifecycle wording.)
-		if !gate.fail(fmt.Errorf("http_error: %v", err)) {
+	// v0.9.74: the request phase is a two-iteration loop — a 401 on the first
+	// attempt earns one renewal and one resend (the chat half of 0.9.68's
+	// billing-plane heal; same contract as the sync executor path, see
+	// handleExecExecute). Every other status, or a heal that cannot rescue
+	// the request, breaks out, and the failure reporting below runs on the
+	// FINAL attempt's status and payload — a healed request continues into
+	// the normal pump flow as if it had simply worked.
+	var stream *hostHTTPStream
+	var statusCode int
+	var respHdr http.Header
+	var verdict chat401Verdict
+	attempts := 0
+	for {
+		attempts++
+		req1 := httpReq
+		var err error
+		if attempts > 1 {
+			req1, err = buildReq(sa)
+		}
+		var s *hostHTTPStream
+		var code int
+		var hdr http.Header
+		if err == nil {
+			s, code, hdr, err = hostHTTPDoStream(req1)
+		}
+		if err != nil {
+			publishUsage(requestedModel, upstreamModel, authUID, started, usage.Detail{}, true, 0, err.Error())
+			// The transport-level failure carries no upstream status; surface it to
+			// the hand-off as a plain pre-answer failure (status 0) so a stalled
+			// stream that errors before answering never opens the host stream.
+			// (Deliberately NOT tabled in cooldown.go: a transport hiccup says
+			// nothing about the pair — same reasoning as policy.go's
+			// transport-lifecycle wording.)
+			if !gate.fail(fmt.Errorf("http_error: %v", err)) {
+				return
+			}
+			streamEmitError(streamID, fmt.Sprintf("http_error: %v", err))
 			return
 		}
-		streamEmitError(streamID, fmt.Sprintf("http_error: %v", err))
-		return
+		stream, statusCode, respHdr = s, code, hdr
+		if code < 400 || attempts == 2 || code != http.StatusUnauthorized || buildReq == nil {
+			break
+		}
+		// First attempt got a 401: try the heal before reporting it. The body is
+		// rebuilt by buildReq from the same prepared bytes (the realm family
+		// cannot flip within one credential's refresh — only the auth-bearing
+		// headers and endpoint ride the fresh snapshot).
+		outcome, fresh := healChat401(authID, sa)
+		if outcome != chat401HealResend || fresh == nil {
+			if outcome == chat401SessionDead {
+				verdict.SessionDead = true
+			}
+			break
+		}
+		stream.Close() // release the bounced attempt's stream before the resend
+		sa = fresh
 	}
 	defer stream.Close()
 	if statusCode >= 400 {
 		// Drain the error body via the same bridge so the message is complete.
 		errPayload, _ := io.ReadAll(newHostStreamReader(stream))
-		publishUsage(requestedModel, upstreamModel, authUID, started, usage.Detail{}, true, statusCode, string(errPayload))
-		noteModelRateLimitFromPayload(authUID, upstreamModel, statusCode, string(errPayload))
+		errText := string(errPayload)
+		if statusCode == http.StatusUnauthorized && attempts == 2 {
+			verdict.RenewedRefused = true
+		}
+		publishUsage(requestedModel, upstreamModel, authUID, started, usage.Detail{}, true, statusCode, errText)
+		noteModelRateLimitFromPayload(authUID, upstreamModel, statusCode, errText)
+		// v0.9.73: 403+11140 quarantines the credential (account restricted
+		// upstream) on the async path too.
+		noteAccountRestrictionFromPayload(authID, sa, statusCode, errText)
 		// issue #35: >=400 failures also feed the per-(credential, model)
 		// cooldown table (6004 was just noted into its own registry; the
 		// classifier here defers to it, see cooldown.go).
-		noteModelCooldownFailure(authID, sa, upstreamModel, statusCode, string(errPayload))
+		noteModelCooldownFailure(authID, sa, upstreamModel, statusCode, errText)
 		if authUID != "" {
-			go reconcileByUID(authUID, statusCode, string(errPayload))
+			go reconcileByUID(authUID, statusCode, errText)
 		}
-		fullErr := translateChatUpstreamErrorFull(statusCode, string(errPayload), sa, respHdr)
+		fullErr := translateChatUpstreamErrorFull(statusCode, errText, sa, respHdr)
 		// An upstream >=400 already has a real status: hand it to the hand-off
 		// synchronously as a status-bearing failed envelope (the existing
 		// upstreamStatusError policy) instead of the lossy in-band text error.
-		if !gate.fail(upstreamStatusError(statusCode, string(errPayload), fullErr)) {
+		// v0.9.74: a heal verdict (session dead / renewed-but-refused) appends
+		// its bilingual re-login guidance.
+		if !gate.fail(verdict.annotate(upstreamStatusError(statusCode, errText, fullErr))) {
 			return
 		}
 		streamEmitError(streamID, fullErr.Error())
@@ -295,6 +346,8 @@ func pumpUpstreamStream(httpReq *http.Request, cancel context.CancelFunc, stream
 	// v0.9.25: learn the real model behind a tier alias from the response
 	// echo (Intl only — no-op for every other id).
 	noteLearnedRealModel(upstreamModel, collector.respModel)
+	// v0.9.73: healthy answer clears restriction state (self-heal, async path).
+	noteAccountHealthy(authID, sa)
 	invalidateAccountCredits(authID, authUID)
 }
 
@@ -317,6 +370,8 @@ func pumpUpstreamStream(httpReq *http.Request, cancel context.CancelFunc, stream
 // caller must not run the empty-stream / read-error tail.
 func pumpStreamFrames(scanner *bufio.Scanner, sink streamSink, gate *streamHeadGate, sseFramed bool, collector *sseUsageCollector, requestedModel, upstreamModel, authUID string, started time.Time, sa *storedAuth) (bool, bool) {
 	seenPayload := false
+	sawFinish := false
+	sawTerminator := false
 	gating := gate != nil
 	var pending [][]byte
 	// Issue #30: per-choice output scrubbers — strip the leading tag-block run
@@ -351,8 +406,15 @@ func pumpStreamFrames(scanner *bufio.Scanner, sink streamSink, gate *streamHeadG
 			return seenPayload, true
 		}
 		seenPayload = seenPayload || meaningful
-		if content == "" || content == "[DONE]" {
+		if content == "[DONE]" {
+			sawTerminator = true
 			continue
+		}
+		if content == "" {
+			continue
+		}
+		if chunkCarriesFinish(content) {
+			sawFinish = true
 		}
 		collector.feed(content)
 		cleaned := cleanChunkJSON(scrubTagBlocksInChunk(content, scrubbers))
@@ -408,6 +470,17 @@ func pumpStreamFrames(scanner *bufio.Scanner, sink streamSink, gate *streamHeadG
 			return seenPayload, true
 		}
 	}
+	// Truncation witness: a payload stream that simply stops without a
+	// non-empty finish_reason or the [DONE] sentinel delivered a partial
+	// answer. Report it in-band instead of letting the client take the cut as
+	// the model's final word. A read failure is handled by the caller's tail
+	// (it has the real error), so this guard only covers a clean EOF.
+	if seenPayload && !sawFinish && !sawTerminator && scanner.Err() == nil {
+		msg := truncatedStreamError().Error()
+		publishUsage(requestedModel, upstreamModel, authUID, started, collector.detail(), true, 0, msg)
+		sink.emitError(msg)
+		return seenPayload, true
+	}
 	return seenPayload, false
 }
 
@@ -415,14 +488,17 @@ func pumpStreamFrames(scanner *bufio.Scanner, sink streamSink, gate *streamHeadG
 // the upstream, clean each chunk, return them as a slice. The collector, when
 // non-nil, observes raw upstream chunks for usage extraction. statusCode is the
 // upstream HTTP status (0 for transport-level failures).
-func collectUpstreamStream(body []byte, sa *storedAuth, sseFramed bool, collector *sseUsageCollector, upstreamModel string) ([]pluginapi.ExecutorStreamChunk, int, error) {
-	httpReq, err := http.NewRequest(http.MethodPost, endpointChatFor(sa), bytes.NewReader(body))
-	if err != nil {
-		return nil, 0, err
+func collectUpstreamStream(body []byte, sa *storedAuth, authID string, sseFramed bool, collector *sseUsageCollector, upstreamModel string) ([]pluginapi.ExecutorStreamChunk, int, error) {
+	attempt := func(sa *storedAuth) (*hostHTTPStream, int, http.Header, error) {
+		httpReq, err := http.NewRequest(http.MethodPost, endpointChatFor(sa), bytes.NewReader(body))
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		backendHeaders(httpReq, sa)
+		// Compliance: route via host.http.do_stream so request-log captures the call.
+		return hostHTTPDoStream(httpReq)
 	}
-	backendHeaders(httpReq, sa)
-	// Compliance: route via host.http.do_stream so request-log captures the call.
-	stream, statusCode, respHdr, err := hostHTTPDoStream(httpReq)
+	stream, statusCode, respHdr, err := attempt(sa)
 	if err != nil {
 		return nil, 0, fmt.Errorf("http_error: %w", err)
 	}
@@ -430,16 +506,53 @@ func collectUpstreamStream(body []byte, sa *storedAuth, sseFramed bool, collecto
 	reader := newHostStreamReader(stream)
 	if statusCode >= 400 {
 		errPayload, _ := io.ReadAll(reader)
+		errText := string(errPayload)
+		// v0.9.74: chat-plane 401 heal (same contract as the sync executor
+		// path — see handleExecExecute). One renewal and one resend BEFORE
+		// the failure bookkeeping, so a rescued request is indistinguishable
+		// from one that worked; the body is reused as-is (the realm family
+		// cannot flip within one credential's refresh — only the auth-bearing
+		// headers and endpoint ride the fresh snapshot).
+		var verdict chat401Verdict
+		if statusCode == http.StatusUnauthorized {
+			outcome, fresh := healChat401(authID, sa)
+			if outcome == chat401HealResend && fresh != nil {
+				stream2, st2, hdr2, err2 := attempt(fresh)
+				if err2 != nil {
+					// The heal worked; the resend's transport failure is the
+					// primary failure now (plain http_error, no credential verdict).
+					return nil, 0, fmt.Errorf("http_error: %w", err2)
+				}
+				defer stream2.Close()
+				reader2 := newHostStreamReader(stream2)
+				if st2 < 400 {
+					chunks, errAgg := aggregateSSEWithCollector(reader2, sseFramed, collector)
+					if errAgg != nil {
+						return chunks, st2, errAgg
+					}
+					return chunks, st2, nil
+				}
+				p2, _ := io.ReadAll(reader2)
+				statusCode, respHdr, errText = st2, hdr2, string(p2)
+				if st2 == http.StatusUnauthorized {
+					verdict.RenewedRefused = true
+				}
+			} else if outcome == chat401SessionDead {
+				verdict.SessionDead = true
+			}
+		}
 		if sa != nil {
-			noteModelRateLimitFromPayload(sa.Account.UID, upstreamModel, statusCode, string(errPayload))
+			noteModelRateLimitFromPayload(sa.Account.UID, upstreamModel, statusCode, errText)
 		}
 		if sa != nil && sa.Account.UID != "" {
-			go reconcileByUID(sa.Account.UID, statusCode, string(errPayload))
+			go reconcileByUID(sa.Account.UID, statusCode, errText)
 		}
 		// v0.9.17: account-level statuses ride the error envelope so the
 		// host cooldown layer stops re-picking a drained credential.
-		return nil, statusCode, upstreamStatusError(statusCode, string(errPayload),
-			translateChatUpstreamErrorFull(statusCode, string(errPayload), sa, respHdr))
+		// v0.9.74: a heal verdict (session dead / renewed-but-refused)
+		// appends its bilingual re-login guidance to the translated error.
+		return nil, statusCode, verdict.annotate(upstreamStatusError(statusCode, errText,
+			translateChatUpstreamErrorFull(statusCode, errText, sa, respHdr)))
 	}
 	chunks, errAgg := aggregateSSEWithCollector(reader, sseFramed, collector)
 	if errAgg != nil {
@@ -478,6 +591,8 @@ func aggregateSSEWithCollector(r io.Reader, sseFramed bool, collector *sseUsageC
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var chunks []pluginapi.ExecutorStreamChunk
 	seenPayload := false
+	sawFinish := false
+	sawTerminator := false
 	// Issue #30: per-choice output scrubbers (see tag_scrub.go).
 	scrubbers := map[int]*thoughtTagScrubber{}
 	// Issue #36: per-choice tool-call accumulator (see finish_reason.go).
@@ -488,8 +603,15 @@ func aggregateSSEWithCollector(r io.Reader, sseFramed bool, collector *sseUsageC
 			return chunks, frameErr
 		}
 		seenPayload = seenPayload || meaningful
-		if content == "" || content == "[DONE]" {
+		if content == "[DONE]" {
+			sawTerminator = true
 			continue
+		}
+		if content == "" {
+			continue
+		}
+		if chunkCarriesFinish(content) {
+			sawFinish = true
 		}
 		if collector != nil {
 			collector.feed(content)
@@ -509,6 +631,9 @@ func aggregateSSEWithCollector(r io.Reader, sseFramed bool, collector *sseUsageC
 	}
 	if !seenPayload {
 		return chunks, emptyStreamError()
+	}
+	if !sawFinish && !sawTerminator {
+		return chunks, truncatedStreamError()
 	}
 	// Issue #30 fail-open: release scrubber tails verbatim (see pumpStreamFrames).
 	for _, chunk := range scrubTailChunks(scrubbers, sseFramed) {
@@ -576,7 +701,15 @@ func cleanChunkJSON(s string) string {
 			}
 		}
 	}
-	if !changed {
+	// v0.9.61: some realms (Intl/CodeBuddy IDE) emit every usage block with a
+	// hard-coded 0 inside a foreign sibling key — e.g. cached_tokens=0 beside
+	// the real prompt_cache_hit_tokens. Host usage collectors read
+	// prompt_tokens_details.cached_tokens via gjson Exists(), so a zero there
+	// shadows the populated key and the request is recorded as a full miss.
+	// Rewrite the OpenAI view before ANY consumer sees it (usageDetailFromMap
+	// and CPA's ParseOpenAIUsageStream alike); display-only keys stay put.
+	// Both rewrite flags feed one decision: re-marshal or pass through.
+	if !alignCacheUsage(obj) && !changed {
 		return s
 	}
 	out, err := json.Marshal(obj)
@@ -584,6 +717,80 @@ func cleanChunkJSON(s string) string {
 		return s
 	}
 	return string(out)
+}
+
+// alignCacheUsage rewrites an OpenAI-shaped "usage" object so the canonical
+// cache fields carry the value the realm actually reported. The Intl gateway
+// fills prompt_cache_hit_tokens (and its miss sibling) while leaving
+// cached_tokens / cache_read_input_tokens / prompt_tokens_details.cached_tokens
+// at 0; CN and OpenAI-shaped realms fill cached_tokens instead. Precedence:
+// a positive cached_tokens, then cache_read_input_tokens, then
+// prompt_cache_hit_tokens. Prompt token accounting is left alone — these
+// gateways already report prompt_tokens inclusive of the cached part (the
+// same convention usageDetailFromMap and CPA's Claude translator use).
+func alignCacheUsage(obj map[string]any) bool {
+	m, ok := obj["usage"].(map[string]any)
+	if !ok || len(m) == 0 {
+		return false
+	}
+	cached := positiveNumber(m["cached_tokens"])
+	if cached == 0 {
+		cached = positiveNumber(m["cache_read_input_tokens"])
+	}
+	if cached == 0 {
+		cached = positiveNumber(m["prompt_cache_hit_tokens"])
+	}
+	if cached == 0 {
+		return false
+	}
+	changed := false
+	if positiveNumber(m["cached_tokens"]) == 0 {
+		m["cached_tokens"] = cached
+		changed = true
+	}
+	if positiveNumber(m["cache_read_input_tokens"]) == 0 {
+		m["cache_read_input_tokens"] = cached
+		changed = true
+	}
+	details, _ := m["prompt_tokens_details"].(map[string]any)
+	if details == nil {
+		details = map[string]any{}
+		m["prompt_tokens_details"] = details
+		changed = true
+	}
+	if positiveNumber(details["cached_tokens"]) == 0 {
+		details["cached_tokens"] = cached
+		changed = true
+	}
+	completionDetails, _ := m["completion_tokens_details"].(map[string]any)
+	if completionDetails != nil && positiveNumber(completionDetails["cached_tokens"]) == 0 {
+		completionDetails["cached_tokens"] = cached
+		changed = true
+	}
+	return changed
+}
+
+// positiveNumber returns v as a positive int64, or 0 for anything else.
+func positiveNumber(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 {
+			return int64(n)
+		}
+	case int64:
+		if n > 0 {
+			return n
+		}
+	case int:
+		if n > 0 {
+			return int64(n)
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i > 0 {
+			return i
+		}
+	}
+	return 0
 }
 
 func aggregateCompletion(r io.Reader, model string) ([]byte, error) {
@@ -601,6 +808,8 @@ func aggregateCompletion(r io.Reader, model string) ([]byte, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	seenPayload := false
+	sawFinish := false
+	sawTerminator := false
 	for scanner.Scan() {
 		// v0.12.76: route every line through workBuddyStreamFrame — the
 		// non-stream path used to swallow upstream error frames (SSE
@@ -612,8 +821,15 @@ func aggregateCompletion(r io.Reader, model string) ([]byte, error) {
 			return nil, frameErr
 		}
 		seenPayload = seenPayload || meaningful
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			sawTerminator = true
 			continue
+		}
+		if data == "" {
+			continue
+		}
+		if chunkCarriesFinish(data) {
+			sawFinish = true
 		}
 		var chunk map[string]any
 		if json.Unmarshal([]byte(data), &chunk) != nil {
@@ -683,6 +899,9 @@ func aggregateCompletion(r io.Reader, model string) ([]byte, error) {
 	// single completion payload is an upstream failure, not a success.
 	if !seenPayload {
 		return nil, emptyStreamError()
+	}
+	if !sawFinish && !sawTerminator {
+		return nil, truncatedStreamError()
 	}
 
 	// Issue #30: strip the leading tag-block run the reasoning replay
@@ -888,4 +1107,30 @@ func dropTruncatedToolCalls(calls []map[string]any) []map[string]any {
 		kept = append(kept, call)
 	}
 	return kept
+}
+
+// chunkCarriesFinish reports whether an SSE payload holds a non-empty
+// finish_reason on any choice — the only proof that the upstream finished the
+// turn on purpose. A bare [DONE] is the other deliberate end (tracked
+// separately); finish_reason=length/tool_calls both count as deliberate.
+// (Ported with the 0.9.70 stream_termination tests: the truncation witness
+// added in 0.9.64 relies on it.)
+func chunkCarriesFinish(s string) bool {
+	if !strings.Contains(s, "finish_reason") {
+		return false
+	}
+	var obj struct {
+		Choices []struct {
+			FinishReason *string `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(s), &obj) != nil {
+		return false
+	}
+	for _, c := range obj.Choices {
+		if c.FinishReason != nil && *c.FinishReason != "" {
+			return true
+		}
+	}
+	return false
 }

@@ -163,6 +163,13 @@ func emptyStreamError() error {
 	return fmt.Errorf("empty_stream: workbuddy upstream closed before a completion payload (unexpected EOF)")
 }
 
+// truncatedStreamError marks a stream that ended without any deliberate
+// terminator (finish_reason or [DONE]) — the upstream cut the answer.
+// (Ported with the 0.9.70 stream_termination tests.)
+func truncatedStreamError() error {
+	return fmt.Errorf("truncated_stream: workbuddy upstream ended without finish_reason (unexpected EOF)")
+}
+
 // upstreamReadError renders a mid-stream read failure with the same
 // transport-lifecycle classification as emptyStreamError.
 func upstreamReadError(err error) error {

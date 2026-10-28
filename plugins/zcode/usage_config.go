@@ -36,7 +36,7 @@ var (
 	identityOSVersion      = "" // X-Os-Version (Windows/macOS have no default)
 	identityReleaseChannel = "" // X-Release-Channel
 	identityDeviceMid      = "" // device id for NEW logins (empty = fresh UUID)
-	identitySessionID      = "" // pins x-session-id (empty = fresh UUID)
+	identitySessionID      = "" // pins x-session-id (empty = per-conversation UUID)
 	identityTraceID        = "" // pins x-zcode-trace-id (empty = fresh UUID)
 
 	// usageReportURL / usageReportKey: POST NDJSON to CPA-Manager-Plus

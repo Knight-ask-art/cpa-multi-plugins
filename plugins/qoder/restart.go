@@ -142,9 +142,11 @@ func planForPath(p, fallbackKind string) restartPlan {
 	return restartPlan{Kind: fallbackKind, Target: p}
 }
 
-// modelIDsDir is the plugin state directory (the parent of the umid dir).
+// modelIDsDir is the plugin state directory (a sibling of the umid root —
+// deliberately NOT under the per-region umid dirs 0.8.67 introduced, so the
+// model-id cache and the restart helper stay one shared copy per deployment).
 func modelIDsDir() string {
-	return filepath.Clean(filepath.Join(umidProvisionDir(), "..", "qoder"))
+	return filepath.Clean(filepath.Join(umidProvisionRoot(), "..", "qoder"))
 }
 
 func restartLogPath() string    { return filepath.Join(modelIDsDir(), restartLogName) }

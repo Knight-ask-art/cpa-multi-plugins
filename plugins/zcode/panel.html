@@ -105,7 +105,7 @@ button.sec{background:var(--btn-sec);color:var(--fg)}button:disabled{opacity:.5;
     <div style="margin-top:10px"><button onclick="modelGroupsSave(this)">保存排除</button> <span class="sub">宿主热加载后数秒内生效</span></div>
   </div>
   <div class="card" id="claimOpsCard">
-    <h2>活动自动领取 <span class="badge">v0.2.1</span></h2>
+    <h2>活动自动领取 <span class="badge">v0.2.7</span></h2>
     <div class="sub">后台每 5 分钟检查可领取活动并自动领取（issue #23，移植上游 scheduler 语义）。活动挂验证码门时，用本页浏览器铸造的无感令牌（验证码池）自动过验；令牌耗尽会出现「需验证码」提示——点下面的按钮补几个即可恢复全自动。</div>
     <div id="claimOpsStatus"><div class="sub">加载中…</div></div>
     <div class="bar" style="margin-top:10px"><button onclick="mintPoolTokens(this)">验证码补给 ×3</button></div>
@@ -624,7 +624,7 @@ function probeBadge(p){
 }
 function activityProbeHTML(list){
   if(!list.length) return '';
-  let html='<div class="card"><h2>活动探测 <span class="badge">v0.2.1</span></h2>'
+  let html='<div class="card"><h2>活动探测 <span class="badge">v0.2.7</span></h2>'
     +'<div class="sub" style="margin:6px 0 10px">「没有活动」可能来自三处：上游确实没挂、账号不够资格、或者我们的查询根本没打通。下面逐条列出每个入口这次的实际结果（时间、HTTP、返回条数）。</div>';
   list.forEach(function(acc){
     html+='<div class="sub" style="margin:10px 0 4px"><b>'+escHtml(acc.account||'账号')+'</b></div>';
@@ -655,7 +655,8 @@ async function loadPreview(){
   const probeHTML=activityProbeHTML(data.probes||[]);
   if(!plans.length){
     box.innerHTML='<div class="card"><h2>当前没有可领取的活动</h2><div class="sub">内联的「活动」通常挂在下面几处之一；这里把每一处都问过了，结论一起列出——'
-      +'上游答了「没有」和上游没答（报错/无此接口）是两回事，别混着看。久未变动时点右上「刷新」重问一次。</div>'
+      +'上游答了「没有」和上游没答（报错/无此接口）是两回事，别混着看。久未变动时点右上「刷新」重问一次。'
+      +'邀请制/定向活动（如 1024 Dev Day 邀请礼包）由官网通道下发，不经过本列表——在官网领取后，对应额度池会直接出现在上方的余量区。</div>'
       +'<div class="sub" style="margin-top:6px">查询时间：'+escHtml(probeTimeText(data))+'</div></div>'
       +probeHTML;
     return;
@@ -685,8 +686,10 @@ function loadCapSdk(){
   capSdkPromise=new Promise(function(res,rej){
     const s=document.createElement('script');
     s.src=CAP_SDK_URL;
-    s.onload=function(){res()};
-    s.onerror=function(){capSdkPromise=null; rej(new Error('验证码组件加载失败（浏览器需能访问 alicdn.com）'))};
+    let done=false;
+    const timer=setTimeout(function(){ if(!done){ done=true; capSdkPromise=null; rej(new Error('验证码组件加载超时（浏览器需能访问 alicdn.com，请检查加速器/代理）')); } },12000);
+    s.onload=function(){ if(!done){ done=true; clearTimeout(timer); res(); } };
+    s.onerror=function(){ if(!done){ done=true; clearTimeout(timer); capSdkPromise=null; rej(new Error('验证码组件加载失败（浏览器需能访问 alicdn.com）')); } };
     document.head.appendChild(s);
   });
   return capSdkPromise;
@@ -730,7 +733,13 @@ async function claimPlan(btn){
       element:'#'+boxId, button:'#'+btnId, captchaLogoImg:'', showErrorTip:false,
       getInstance:function(inst){
         instRef=inst;
-        try{ (inst.startTracelessVerification||inst.show).call(inst); }
+        try{
+          const bb=document.getElementById(btnId);
+          if(bb){ bb.click(); return; } // popup 模式官方触发：程序化点 SDK 绑定的隐藏按钮（实测最可靠）
+          if(inst&&typeof inst.show==='function'){ inst.show(); return; }
+          if(inst&&typeof inst.startTracelessVerification==='function'){ inst.startTracelessVerification(); return; }
+          toast('验证码实例缺少触发方法：'+(inst?Object.getOwnPropertyNames(Object.getPrototypeOf(inst)||inst).join(','):'实例为空')+'，请反馈'); finish();
+        }
         catch(e){ toast('验证码启动失败：'+e.message); finish(); }
       },
       success:async function(result){
@@ -795,7 +804,13 @@ async function mintPoolTokens(btn){
         element:'#'+boxId, button:'#'+btnId, captchaLogoImg:'', showErrorTip:false,
         getInstance:function(inst){
           instRef=inst;
-          try{ (inst.startTracelessVerification||inst.show).call(inst); }
+          try{
+            const bb=document.getElementById(btnId);
+            if(bb){ bb.click(); return; } // popup 模式官方触发：程序化点 SDK 绑定的隐藏按钮（实测最可靠）
+            if(inst&&typeof inst.show==='function'){ inst.show(); return; }
+            if(inst&&typeof inst.startTracelessVerification==='function'){ inst.startTracelessVerification(); return; }
+            clearTimeout(watchdog); res(false);
+          }
           catch(e){ clearTimeout(watchdog); res(false); }
         },
         success:function(result){

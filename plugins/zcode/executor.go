@@ -8,8 +8,11 @@
 //     {key} is the RESOLVED plan key ("{id}.{secret}") from auth_keyres.go.
 //   - The LLM User-Agent carries the `ai-sdk/anthropic/3.0.81` SDK suffix.
 //   - Trace headers attribute every model request: x-request-id,
-//     x-zcode-session-type: main, x-zcode-trace-id, x-query-id, x-session-id
-//     (start-plan omits the last two; coding-plan sends all five).
+//     x-zcode-session-type: main, x-zcode-trace-id, x-query-id, x-session-id.
+//     Since 0.2.6 x-session-id names the CONVERSATION (conversationSessionID,
+//     session_id.go) on both planes — BigModel's prompt cache follows it —
+//     while x-query-id stays per-request; start-plan also carries
+//     x-zcode-query-source: main_turn (0.2.4).
 //   - The V4 signing gate decides per (origin, credential) whether Ed25519 +
 //     PoW headers ride the request (signing.go); this layer just asks.
 package main
@@ -70,7 +73,7 @@ func offPeakRouteFor(sa *storedAuth, ticketID string) chatRoute {
 	return chatRoute{
 		endpoint:        offPeakMessagesEndpoint,
 		anthropic:       true,
-		applyHeaders:    func(req *http.Request, s *storedAuth, body string) { applyOffPeakChatHeaders(req, s, ticketID) },
+		applyHeaders:    func(req *http.Request, s *storedAuth, body string) { applyOffPeakChatHeaders(req, s, ticketID, body) },
 		offPeakTicketID: ticketID,
 		plane:           planeOffPeak,
 	}
@@ -93,6 +96,9 @@ func buildChatBody(payload []byte, upstreamModel string, stream bool) (string, e
 	if len(payload) == 0 {
 		return "", fmt.Errorf("empty chat payload")
 	}
+	// Plugin-side content-gate scrubbing: rewrite the client's own trigger
+	// phrases before the body is pinned for the upstream (see sanitize_prompt.go).
+	payload = scrubPromptPayload(payload)
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &obj); err != nil {
 		return "", fmt.Errorf("payload parse: %w", err)
@@ -120,7 +126,11 @@ func applyChatHeaders(req *http.Request, sa *storedAuth, body string) {
 	for k, v := range buildLlmIdentityHeaders(id) {
 		req.Header.Set(k, v)
 	}
-	applyTraceHeadersWith(req, id)
+	// v0.2.6 (magpie zcode 2b56b3b, #388): x-session-id is the CONVERSATION's
+	// stable UUID — BigModel keys its prompt cache on it (3/12 turns hit with a
+	// per-request fresh UUID, 24/24 with a stable one). The other trace
+	// headers stay per-request: they name THIS request, not the conversation.
+	applyTraceHeadersWithSession(req, id, conversationSessionIDWithPin([]byte(body), id, sa.Auth.DeviceMid))
 	req.Header.Set("Authorization", "Bearer "+sa.Auth.AccessToken)
 	ua := req.Header.Get("User-Agent")
 	if ua != "" {
@@ -134,26 +144,32 @@ func applyTraceHeaders(req *http.Request) {
 	applyTraceHeadersWith(req, zcodeIdentity())
 }
 
-// applyTraceHeadersWith stamps the trace set from an already-resolved identity
-// snapshot.
-//
-// Every id is a fresh UUID in real traffic, so neither identity_session_id nor
-// identity_trace_id has a default: a constant id across thousands of requests
-// is a distinguisher no real client produces, and pinning one is only useful
-// for reproducing a specific capture. The pins are applied where they exist and
-// ignored where they don't, per-id, so pinning the trace id does not
-// accidentally freeze the session id — and vice versa.
-//
-// x-session-id is the one with a consumer beyond attribution: the V4 signing
-// message binds to it (sessionIdFromRequest reads it back off the request), so
-// a pin changes the signature too. That stays self-consistent because the
-// signer reads the header rather than generating its own.
+// applyTraceHeadersWith stamps the trace set with a fresh per-request session
+// id — the pre-0.2.6 shape, kept for callers with no chat body to name a
+// conversation from.
 func applyTraceHeadersWith(req *http.Request, id identityConfigSnapshot) {
+	applyTraceHeadersWithSession(req, id, firstNonEmpty(id.sessionID, uuid.NewString()))
+}
+
+// applyTraceHeadersWithSession stamps the trace set from an already-resolved
+// identity snapshot with a caller-provided conversation session id.
+//
+// The other ids are fresh UUIDs in real traffic, so identity_trace_id has no
+// default: a constant id across thousands of requests is a distinguisher no
+// real client produces, and pinning one is only useful for reproducing a
+// specific capture.
+//
+// x-session-id has a consumer beyond attribution: the V4 signing message binds
+// to it (sessionIdFromRequest reads it back off the request), so the signer
+// sees exactly the value conversationSessionID produced (or the
+// identity_session_id pin). That stays self-consistent because the signer
+// reads the header rather than generating its own.
+func applyTraceHeadersWithSession(req *http.Request, id identityConfigSnapshot, sessionID string) {
 	req.Header.Set("x-request-id", uuid.NewString())
 	req.Header.Set("x-zcode-session-type", "main")
 	req.Header.Set("x-zcode-trace-id", firstNonEmpty(id.traceID, uuid.NewString()))
 	req.Header.Set("x-query-id", uuid.NewString())
-	req.Header.Set("x-session-id", firstNonEmpty(id.sessionID, uuid.NewString()))
+	req.Header.Set("x-session-id", sessionID)
 }
 
 // sessionIdFromRequest extracts the x-session-id value — the signing message
@@ -164,11 +180,17 @@ func sessionIdFromRequest(req *http.Request) string {
 
 // applyStartPlanChatHeaders applies the start-plan gateway's header set:
 // identity (g6n) + the three-header trace subset (start-plan omits
-// x-query-id/x-session-id — the client has no query/session context on this
-// plane) + `Authorization: Bearer {plan JWT}` + the required
-// anthropic-version + the ai-sdk/anthropic UA suffix (bundle `Cm`/`k0o`:
-// real anthropic-kind LLM requests arrive as
+// x-query-id — the client has no query context on this plane) +
+// x-session-id (0.2.6: the conversation UUID, as the client sends on every
+// zcode request) + x-zcode-query-source: main_turn (0.2.4, ZCode 3.16's
+// model-request attribution) + `Authorization: Bearer {plan JWT}` + the
+// required anthropic-version + the ai-sdk/anthropic UA suffix (bundle
+// `Cm`/`k0o`: real anthropic-kind LLM requests arrive as
 // `ZCode/{ver} ai-sdk/anthropic/3.0.81`).
+//
+// The set is whitelist-by-construction (every header is Set explicitly, the
+// request is built fresh), so nothing an agent sent can ride through, and the
+// endpoint is a fixed const with no query string.
 func applyStartPlanChatHeaders(req *http.Request, sa *storedAuth, body string) {
 	id := zcodeIdentity()
 	req.Header.Set("Content-Type", "application/json")
@@ -178,6 +200,8 @@ func applyStartPlanChatHeaders(req *http.Request, sa *storedAuth, body string) {
 	req.Header.Set("x-request-id", uuid.NewString())
 	req.Header.Set("x-zcode-session-type", "main")
 	req.Header.Set("x-zcode-trace-id", firstNonEmpty(id.traceID, uuid.NewString()))
+	req.Header.Set("x-session-id", conversationSessionIDWithPin([]byte(body), id, sa.Auth.DeviceMid))
+	req.Header.Set("x-zcode-query-source", "main_turn")
 	req.Header.Set("Authorization", "Bearer "+sa.Auth.JWT)
 	req.Header.Set("anthropic-version", anthropicVersion)
 	ua := req.Header.Get("User-Agent")

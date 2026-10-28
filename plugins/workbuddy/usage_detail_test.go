@@ -58,3 +58,51 @@ func TestSseUsageCollector(t *testing.T) {
 		t.Fatal("collector should retain last usage")
 	}
 }
+
+// Intl gateway usage shape, captured live 2026-10-17 on www.codebuddy.ai: the
+// cache counters the realm actually fills are prompt_cache_hit_tokens /
+// prompt_cache_miss_tokens, while cached_tokens and cache_read_input_tokens
+// are present but hard-coded 0.
+func TestUsageDetailFromMap_IntlPromptCacheHit(t *testing.T) {
+	m := map[string]any{
+		"prompt_tokens":             float64(7213),
+		"completion_tokens":         float64(1),
+		"total_tokens":              float64(7214),
+		"cached_tokens":             float64(0),
+		"cache_read_input_tokens":   float64(0),
+		"prompt_cache_hit_tokens":   float64(7040),
+		"prompt_cache_miss_tokens":  float64(173),
+		"prompt_cache_write_tokens": float64(0),
+	}
+	d := usageDetailFromMap(m)
+	if d.CachedTokens != 7040 {
+		t.Fatalf("cached=%d want 7040 (prompt_cache_hit_tokens)", d.CachedTokens)
+	}
+	if d.CacheReadTokens != 7040 {
+		t.Fatalf("cache_read=%d want 7040 (prompt_cache_hit_tokens)", d.CacheReadTokens)
+	}
+	if d.InputTokens != 7213 {
+		t.Fatalf("input=%d want 7213", d.InputTokens)
+	}
+}
+
+func TestUsageDetailFromMap_OpenAIShapeUnchanged(t *testing.T) {
+	// CN / OpenAI-shaped realms fill cached_tokens only; that value must win
+	// over the (absent) Intl key.
+	m := map[string]any{
+		"prompt_tokens":     float64(13187),
+		"completion_tokens": float64(33),
+		"total_tokens":      float64(13220),
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": float64(13173),
+		},
+	}
+	d := usageDetailFromMap(m)
+	if d.CachedTokens != 0 {
+		t.Fatalf("cached=%d want 0 (nested details are a different lane)", d.CachedTokens)
+	}
+	flat := map[string]any{"prompt_tokens": float64(500), "cached_tokens": float64(400)}
+	if d := usageDetailFromMap(flat); d.CachedTokens != 400 {
+		t.Fatalf("flat cached_tokens: cached=%d want 400", d.CachedTokens)
+	}
+}

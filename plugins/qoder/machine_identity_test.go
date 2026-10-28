@@ -184,22 +184,30 @@ func TestMachineIdentityHintDerivedDisclosesSimulatedSource(t *testing.T) {
 	}
 }
 
-// runtimeInfoArgsDialectTable (v0.8.43, official-package forensics): the
-// spawn dialect must byte-match the client bundle's IUt function —
-// win32/darwin spawn `runtime-info prod --account-stdin` with the account
-// JSON on stdin; linux spawns `runtime-info prod` with stdin ignored.
+// runtimeInfoArgsDialectTable (official-package forensics): the spawn dialect
+// must byte-match the client bundle's IUt function — win32/darwin spawn
+// `runtime-info <env> --account-stdin` with the account JSON on stdin; linux
+// spawns `runtime-info <env>` with stdin ignored. 0.8.67 (magpie 0.2.30): the
+// environment argument is the REGION's own value — CN sends 0 (desktop 0.4.9
+// `regionCode === "global" ? 3 : 0`, CLI ONLINE = 0), intl sends 3 (US_ONLINE)
+// — instead of the hub capture's `prod`.
 func TestRuntimeInfoArgsDialectTable(t *testing.T) {
-	for goos, want := range map[string]struct {
-		args      []string
-		withStdin bool
+	for _, tc := range []struct {
+		region string
+		goos   string
+		args   []string
+		stdin  bool
 	}{
-		"windows": {[]string{"prod", "--account-stdin"}, true},
-		"darwin":  {[]string{"prod", "--account-stdin"}, true},
-		"linux":   {[]string{"prod"}, false},
+		{regionCN, "windows", []string{"0", "--account-stdin"}, true},
+		{regionCN, "darwin", []string{"0", "--account-stdin"}, true},
+		{regionCN, "linux", []string{"0"}, false},
+		{regionIntl, "windows", []string{"3", "--account-stdin"}, true},
+		{regionIntl, "darwin", []string{"3", "--account-stdin"}, true},
+		{regionIntl, "linux", []string{"3"}, false},
 	} {
-		args, withStdin := runtimeInfoArgs(goos)
-		if strings.Join(args, " ") != strings.Join(want.args, " ") || withStdin != want.withStdin {
-			t.Fatalf("runtimeInfoArgs(%q) = %v,%v want %v,%v", goos, args, withStdin, want.args, want.withStdin)
+		args, withStdin := runtimeInfoArgs(tc.goos, tc.region)
+		if strings.Join(args, " ") != strings.Join(tc.args, " ") || withStdin != tc.stdin {
+			t.Fatalf("runtimeInfoArgs(%q,%q) = %v,%v want %v,%v", tc.goos, tc.region, args, withStdin, tc.args, tc.stdin)
 		}
 	}
 }
@@ -240,8 +248,10 @@ func TestQDUmidBinNativeBridgeEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fake bridge args missing: %v", err)
 	}
-	if got := strings.TrimSpace(string(argsRaw)); got != "prod" {
-		t.Fatalf("linux dialect args = %q, want %q", got, "prod")
+	// 0.8.67: the argument is the region's own UMID environment (this test
+	// runs the cn region, so 0), not the hub capture's `prod`.
+	if got := strings.TrimSpace(string(argsRaw)); got != "0" {
+		t.Fatalf("linux dialect args = %q, want %q", got, "0")
 	}
 	// Machine-level cache: the same region returns the SAME identity
 	// without re-running the bridge (30-minute TTL, native only).

@@ -658,10 +658,10 @@ func offPeakQueueBudgetError(ticket *offPeakTicket) error {
 // -----------------------------------------------------------------------------
 
 // applyOffPeakChatHeaders = the start-plan header set + the ticket plane's
-// dual credentials + the ticket id. Trace uses the three-header subset (the
-// messages call has no query/session context, same as start-plan).
-func applyOffPeakChatHeaders(req *http.Request, sa *storedAuth, ticketID string) {
-	applyStartPlanChatHeaders(req, sa, "")
+// dual credentials + the ticket id. Trace uses the three-header subset (no
+// x-query-id, same as start-plan); x-session-id names the conversation (body).
+func applyOffPeakChatHeaders(req *http.Request, sa *storedAuth, ticketID, body string) {
+	applyStartPlanChatHeaders(req, sa, body)
 	req.Header.Set("X-Coding-Plan-Api-Key", strings.TrimSpace(sa.Auth.AccessToken))
 	if ticketID != "" {
 		req.Header.Set("X-Off-Peak-Ticket-ID", ticketID)

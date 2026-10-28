@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -284,11 +285,15 @@ func TestProvisionEndToEnd(t *testing.T) {
 	// reads it while serving, so plain closure capture is safe.
 	var tarballURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/registry":
-			w.Write(bytes.ReplaceAll(metaRaw, []byte("%TARBALL%"), []byte(tarballURL)))
-		case "/tarball":
+		switch {
+		case r.URL.Path == "/tarball":
 			w.Write(tgz.Bytes())
+		// 0.8.67: the registry var is a BASE now — the region's package path
+		// (@qoder-ai/qodercli for intl, @qodercn-ai/qoderclicn for CN) is
+		// appended per request, so the stub matches by suffix.
+		case strings.HasSuffix(r.URL.Path, "/@qoder-ai/qodercli"),
+			strings.HasSuffix(r.URL.Path, "/@qodercn-ai/qoderclicn"):
+			w.Write(bytes.ReplaceAll(metaRaw, []byte("%TARBALL%"), []byte(tarballURL)))
 		default:
 			http.NotFound(w, r)
 		}
@@ -300,7 +305,7 @@ func TestProvisionEndToEnd(t *testing.T) {
 	defer func() { umidRegistryURL = prevURL }()
 	resetUmidProvisionState(t)
 
-	exe, err := provisionUmidBridge()
+	exe, err := provisionUmidBridge(regionIntl)
 	if err != nil {
 		t.Fatalf("provisionUmidBridge: %v", err)
 	}
@@ -316,7 +321,7 @@ func TestProvisionEndToEnd(t *testing.T) {
 		t.Fatalf("provisioned bridge bytes mismatch: err=%v len=%d want %d", err, len(onDisk), len(blob))
 	}
 	// second call must come from the disk cache, not a re-download
-	if exe2 := provisionedRuntimeInfo(); exe2 != exe {
+	if exe2 := provisionedRuntimeInfo(regionIntl); exe2 != exe {
 		t.Fatalf("provisionedRuntimeInfo cache miss: %q != %q", exe2, exe)
 	}
 }
@@ -332,16 +337,16 @@ func TestProvisionedRuntimeInfoCooldownAndDisable(t *testing.T) {
 	defer func() { umidHTTPFetch = prevFetch }()
 	resetUmidProvisionState(t)
 
-	if exe := provisionedRuntimeInfo(); exe != "" {
+	if exe := provisionedRuntimeInfo(regionIntl); exe != "" {
 		t.Fatalf("failed provisioning must fall back to derived, got %q", exe)
 	}
-	if exe := provisionedRuntimeInfo(); exe != "" {
+	if exe := provisionedRuntimeInfo(regionIntl); exe != "" {
 		t.Fatalf("cooldown retry returned %q", exe)
 	}
 	if fetches != 1 {
 		t.Fatalf("cooldown not honored: %d fetch rounds, want 1 (registry+tarball share one stub)", fetches)
 	}
-	if msg := umidProvisionLastError(); msg == "" || !bytes.Contains([]byte(msg), []byte("stub registry down")) {
+	if msg := umidProvisionLastError(regionIntl); msg == "" || !bytes.Contains([]byte(msg), []byte("stub registry down")) {
 		t.Fatalf("provision error not surfaced for diagnostics: %q", msg)
 	}
 
@@ -349,7 +354,7 @@ func TestProvisionedRuntimeInfoCooldownAndDisable(t *testing.T) {
 	t.Setenv("QD_UMID_AUTO", "0")
 	resetUmidProvisionState(t)
 	fetches = 0
-	if exe := provisionedRuntimeInfo(); exe != "" {
+	if exe := provisionedRuntimeInfo(regionIntl); exe != "" {
 		t.Fatalf("disabled provisioning must return empty, got %q", exe)
 	}
 	if fetches != 0 {
@@ -372,15 +377,15 @@ func resetUmidProvisionState(t *testing.T) {
 	t.Cleanup(func() {
 		umidStateDirOverride = prevOverride
 		umidProvisionStateMu.Lock()
-		umidProvisionPath = ""
-		umidProvisionErr = ""
-		umidProvisionAt = time.Time{}
+		umidProvisionPath = map[string]string{}
+		umidProvisionErr = map[string]string{}
+		umidProvisionAt = map[string]time.Time{}
 		umidProvisionStateMu.Unlock()
 	})
 	umidProvisionStateMu.Lock()
-	umidProvisionPath = ""
-	umidProvisionErr = ""
-	umidProvisionAt = time.Time{}
+	umidProvisionPath = map[string]string{}
+	umidProvisionErr = map[string]string{}
+	umidProvisionAt = map[string]time.Time{}
 	umidProvisionStateMu.Unlock()
 }
 
