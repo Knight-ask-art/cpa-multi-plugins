@@ -260,7 +260,26 @@ func TestProvisionEndToEnd(t *testing.T) {
 	if want == "" {
 		t.Skipf("no bridge component for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
+	// The install pipeline only caches a bridge that RUNS: provisionedRuntimeInfo
+	// health-checks the pair once it is on disk, and a blob that cannot execute
+	// leaves the cache empty (the npm leg gets a turn, correctly). So when the
+	// test cannot supply a runnable bridge, it must say so instead of asserting
+	// the cache — otherwise it fails for a reason unrelated to the pipeline it
+	// documents. QD_UMID_E2E_BIN points at a real runtime-info binary (the
+	// operator bridge on this host) to run the full path.
 	blob := umidFakeBlob(want, 420*1024)
+	if exe := strings.TrimSpace(os.Getenv("QD_UMID_E2E_BIN")); exe != "" {
+		real, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatalf("QD_UMID_E2E_BIN: %v", err)
+		}
+		blob = real
+	} else {
+		// No runnable fixture: the synthetic header the pipeline writes cannot
+		// execute, so the post-install health check refuses it and the cache
+		// stays empty — which is the designed behaviour, not a defect.
+		t.Skipf("no runnable bridge fixture for %s; set QD_UMID_E2E_BIN to a real runtime-info binary to exercise the full install→cache path", want)
+	}
 
 	bundle := "const bridge=\"" + base64.StdEncoding.EncodeToString(blob) + "\";"
 	var tgz bytes.Buffer
@@ -313,8 +332,13 @@ func TestProvisionEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("provisioned bridge missing: %v", err)
 	}
-	if st.Mode()&0o111 == 0 {
-		t.Fatalf("provisioned bridge not executable: %v", st.Mode())
+	// The exec bit only exists on POSIX. Windows ignores mode entirely and
+	// Stat reports 0666 — what matters there is that the file is a real
+	// non-empty binary at the expected path, which the byte check below pins.
+	if runtime.GOOS != "windows" {
+		if st.Mode()&0o111 == 0 {
+			t.Fatalf("provisioned bridge not executable: %v", st.Mode())
+		}
 	}
 	onDisk, err := os.ReadFile(exe)
 	if err != nil || len(onDisk) != len(blob) {
@@ -374,6 +398,18 @@ func resetUmidProvisionState(t *testing.T) {
 	dir := t.TempDir()
 	prevOverride := umidStateDirOverride
 	umidStateDirOverride = func() string { return dir }
+	// The one-time health check of a bridge found on disk is a PROCESS-wide
+	// memo (umidBridgeProbeMu). An earlier test that left a blob under its own
+	// temp state dir marks it probed+legacy, and every later test that puts a
+	// real bridge on disk then gets "" from provisionedRuntimeInfo — that is
+	// the ordering dependence TestProvisionEndToEnd used to show. Reset it with
+	// the per-region state so each test starts from a clean process view.
+	resetBridgeProbeMemo := func() {
+		umidProvisionRunMu.Lock()
+		umidBridgeProbeMu.probed = false
+		umidBridgeProbeMu.legacy = false
+		umidProvisionRunMu.Unlock()
+	}
 	t.Cleanup(func() {
 		umidStateDirOverride = prevOverride
 		umidProvisionStateMu.Lock()
@@ -381,12 +417,14 @@ func resetUmidProvisionState(t *testing.T) {
 		umidProvisionErr = map[string]string{}
 		umidProvisionAt = map[string]time.Time{}
 		umidProvisionStateMu.Unlock()
+		resetBridgeProbeMemo()
 	})
 	umidProvisionStateMu.Lock()
 	umidProvisionPath = map[string]string{}
 	umidProvisionErr = map[string]string{}
 	umidProvisionAt = map[string]time.Time{}
 	umidProvisionStateMu.Unlock()
+	resetBridgeProbeMemo()
 }
 
 // sha512Sum64 is the test-side digest helper for npm-style integrity lines.

@@ -33,7 +33,20 @@ func seedDisplay(raw, name string) {
 }
 
 func TestLocalizedModelsRewritesAndKeepsUpstream(t *testing.T) {
+	// The "unknown id passes through" assertion below is about the STATIC
+	// table, but knownRawModelsCached() also folds in every qoder credential's
+	// persisted model snapshot (through hostAuthListFn, which other tests stub
+	// and cannot restore here). Run order therefore decides whether dfmodel is
+	// "known" — pin the cache to the built-in catalog for this test.
+	resetKnownRawModelsCacheForTest()
+	// Likewise the manual override table: restart_test drives handleModelIDs,
+	// which installs and persists its own table; a reload later in the suite
+	// brings it back, so start this test from an empty one.
+	setModelIDOverrides(map[string]string{})
 	setLocalizeConfig(true, false, map[string]string{})
+	defer setLocalizeConfig(true, false, map[string]string{})
+	// (an explicit empty map: nil means "keep whatever is installed")
+	t.Cleanup(resetKnownRawModelsCacheForTest)
 	seedDisplay("qfmodel", "Qwen3.8-Flash")
 	seedDisplay("gmodel", "GLM-5.3")
 	in := []pluginapi.ModelInfo{

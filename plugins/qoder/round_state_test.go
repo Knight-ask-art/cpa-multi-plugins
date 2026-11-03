@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -68,8 +69,15 @@ func TestRoundStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("state file missing the campaign id: %s", raw)
 	}
 	// 0600 file, 0700 dir — credentials-adjacent state stays private.
-	if fi, _ := os.Stat(path); fi != nil && fi.Mode().Perm() != 0o600 {
-		t.Fatalf("state file perm = %v, want 0600", fi.Mode().Perm())
+	//
+	// Windows has no POSIX permission bits: os.Chmod only toggles the
+	// read-only attribute, so Stat reports 0666 whatever the code asked for.
+	// The check is POSIX-only; the write path itself (Chmod 0600 on the temp
+	// name before the rename) is exercised on every platform regardless.
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(path); fi != nil && fi.Mode().Perm() != 0o600 {
+			t.Fatalf("state file perm = %v, want 0600", fi.Mode().Perm())
+		}
 	}
 
 	// Simulated restart: brand-new memo, load re-armed.

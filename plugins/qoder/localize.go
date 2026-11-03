@@ -124,6 +124,18 @@ var (
 	localizeKnownCount int
 )
 
+// resetKnownRawModelsCacheForTest drops the memoised raw-key set so the next
+// knownRawModelsCached() call re-derives it. Tests need it because the set
+// folds in each credential's persisted snapshots via hostAuthListFn: a test
+// that stubs that seam (and cannot scope it) otherwise decides which raw keys
+// every LATER test considers "known".
+func resetKnownRawModelsCacheForTest() {
+	localizeKnownMu.Lock()
+	localizeKnownSet = nil
+	localizeKnownCount = 0
+	localizeKnownMu.Unlock()
+}
+
 // knownRawModelsCached caches the raw-key set; it refreshes when the catalog
 // grows. host RPCs run without localizeMu held (they are not cheap).
 func knownRawModelsCached() map[string]bool {
