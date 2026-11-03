@@ -6,7 +6,48 @@ upstream work (0.8.64 queue ticket, 0.8.65 truncation witness, 0.8.66
 window-anchored check-in, 0.8.67 region-scoped identity, 0.8.68 queue budget)
 merged onto the local 0.8.79 line, which already had its own RESOURCE_LIMIT
 (10605) pair cooling and stream parking. This fork's own release notes follow
-the upstream sections.
+the upstream sections. Bundled here: 0.8.73 (issue #68, `auth.parse` carries the
+operator fields) and a numeric 0.8.81 section that folds upstream 0.8.71/0.8.72
+into the local resource_limit line (this tree jumps from 0.8.80 to 0.8.81).
+
+## 0.8.81 (this fork)
+
+### Upstream 0.8.71/0.8.72 folded in: the "nobody ahead" ticket stops costing a minute (field report 2026-10-29)
+
+The CN/Intl gateways answer a throttled model with the same shape every time —
+`isQueued: true`, `queueType: p3`, `retryAfterSeconds: 30` — and some of those
+tickets also say `queueCount: 0`. Upstream 0.8.71 (#67) measured that such a
+ticket means head of the queue: the third consecutive probe from one credential
+answered 200 with a full stream, so the 30 seconds is the gate's boilerplate,
+not a real wait.
+
+This tree does not run upstream's retry ladder (0.8.79 deliberately parks the
+stream and moves scheduling to the sibling account instead of sleeping), so the
+fold takes the equivalent form rather than importing `queue_retry.go`:
+
+- `resourceLimitQueueDepth` / `resourceLimitQueueEmpty` read the depth out of
+  the (double-wrapped) body, accepting the numeric and quoted-string shapes;
+- `resourceLimitRetryAfter` returns `resourceLimitEmptyQueueCooldown` (12s — one
+  ladder window) for a head-of-queue ticket; a ticket with a real depth, no
+  depth, or a `null` depth keeps the quoted wait;
+- upstream 0.8.72's review catch is carried over as the null rule: null is
+  'not reported', never a numeric zero.
+
+The error copy and the pair-cooldown reason are unchanged; the pair still leaves
+the per-credential catalog while cooling, so the other region takes the traffic.
+
+## 0.8.73
+
+### The auth.parse response carries the operator fields (issue #68)
+
+Same fix as workbuddy 0.9.82: after #25 the file kept proxy_url, but the
+host's in-memory record (panel display + per-auth outbound proxy) is rebuilt
+from the auth.parse response, and the host's loader paths do not re-read the
+operator fields from the file. `applyHostOwnedAuthFields` (new,
+`host_owned_fields.go`) re-injects the #25 whitelist into the AuthData —
+proxy_url/prefix ride the dedicated fields, all keys ride Metadata so the
+host's persist path writes them back. Unit + end-to-end handleParseAuth
+tests pin the behaviour.
 
 ## 0.8.80 (this fork)
 

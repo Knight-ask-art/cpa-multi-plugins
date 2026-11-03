@@ -671,6 +671,7 @@ async function loadPreview(){
     const win=(p.starts_at||p.ends_at)?'<div class="sub">'+(p.starts_at?fmtUnix(p.starts_at):'')+(p.ends_at?' ~ '+fmtUnix(p.ends_at):'')+'</div>':'';
     html+='<div class="card"><h2>'+escHtml(p.name||p.plan_id)
       +' <span><span class="badge plan">可领取</span>'
+      +(p.source==='banner'?' <span class="badge">横幅活动</span>':'')
       +(p.accounts>1?' <span class="badge">'+p.accounts+' 账号可见</span>':'')
       +'</span></h2>'
       +(p.description?'<div class="sub">'+escHtml(p.description)+'</div>':'')

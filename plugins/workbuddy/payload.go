@@ -1041,6 +1041,55 @@ var (
 	// either token alone passes, only the full phrase 400s).
 	reOMOJunior          = regexp.MustCompile(`(?i)sisyphus-junior\s*-\s*focused\s+executor\s+from\s+ohmyopencode`)
 	omoJuniorReplacement = "Sisyphus-Junior - Focused executor"
+
+	// v0.9.80: the pasted-error poisoning-loop breaker as a word-boundary
+	// match. 0.9.79 used a bare substring replace, which also rewrote
+	// the code embedded inside longer digit runs (probe: ts=1729111280
+	// became ts=172911-1280, order 900111285 became 90011-1285) — user
+	// data the model was asked to read, corrupted silently. The gate's
+	// verified trigger shapes are the BARE code: "code 11128 ...",
+	// `{"code":11128,...}` — the digits as their own token. \b (ASCII
+	// word boundary) fires for every one of those (spaces, colons,
+	// commas, quotes, CJK neighbors are all non-word bytes) and leaves
+	// longer digit runs and letter-flanked forms untouched.
+	rePastedErrorCode          = regexp.MustCompile(`\b11128\b`)
+	pastedErrorCodeReplacement = "11-128"
+
+	// v0.9.81: Claude Code embeds cc_* key-value metadata (cc_entrypoint=
+	// and siblings) as text; the reference strips the pairs in every
+	// role (wb_proxy.py SANITIZE_KV_RE, in tree since the #516 era) as
+	// part of the same fingerprint family as the billing header above.
+	// \b keeps identifier-shaped hosts (foo_cc_x, gcc_=...) out; the
+	// fixpoint loop handles a pair whose value exposes another (the
+	// reference loops until stable the same way).
+	reCCKeyValue = regexp.MustCompile(`(?i)\bcc_[a-z0-9_]+=[^;\r\n]*;?\s*`)
+
+	// v0.9.81: DSH's official @deepseek-ai/dsh-file-reference plugin
+	// (pulled in via @deepseek-ai/dsh-api-session-controller) injects
+	// FILE_REFERENCE_PROMPT into the system prompt, and that segment is
+	// the FOURTH confirmed member of the 11-128 content family
+	// (workbuddy2api-hub #675/#677/#680, fixes #681/#683/#684,
+	// 2026-10-27/28 single-variable replays on the CN realm):
+	//
+	//   A: Tokens prefixed with @ are paths the user explicitly referenced.
+	//   B: Relative paths resolve from the workspace root; absolute paths
+	//      identify files or directories on the host.
+	//   (+ a three-sentence tail about trailing slashes / read tool /
+	//    @"..." quoting)
+	//
+	// Boundary replays: each sentence alone 200; A+B contiguous 400
+	// (#683, 2026-10-27); the full five-sentence paragraph 400 while A+B
+	// alone passed on the next day's pool (#684) — the gate tightened,
+	// and the safe read is that the whole contiguous segment is the
+	// match unit. Either way the minimal fix is the same and breaks
+	// both: insert one "that" into sentence A, which preserves the
+	// meaning verbatim and makes the segment non-contiguous. The
+	// capture groups keep the original case (lowercase prompts stay
+	// lowercase), and the rewrite is naturally idempotent — the fixed
+	// sentence carries "paths that the user", which the pattern (paths
+	// immediately followed by "the user") can never match again.
+	// Scope matches the GUI segment: system/developer/assistant only.
+	reDshFileRef = regexp.MustCompile(`(?i)(Tokens prefixed with @ are paths )(the user explicitly referenced\.)`)
 )
 
 func sanitizeBlockedTemplates(s string) string {
@@ -1074,6 +1123,17 @@ func sanitizeBlockedTemplates(s string) string {
 	// as text; strip the value shape, then rename any bare leftovers.
 	s = reAnthropicBillingHeader.ReplaceAllString(s, "")
 	s = reAnthropicBareHeader.ReplaceAllString(s, "x-anthropic-billing-hdr")
+	// v0.9.81: Claude Code's cc_* key-value metadata pairs, all roles —
+	// same fingerprint family as the billing header (reference
+	// SANITIZE_KV_RE). Every productive pass strictly shortens the
+	// string, so the loop converges; the cap is pure paranoia.
+	for i := 0; i < 8; i++ {
+		r := reCCKeyValue.ReplaceAllString(s, "")
+		if r == s {
+			break
+		}
+		s = r
+	}
 	// v0.9.79: Claude Code feedback line — "give" phrasing is the verified
 	// trigger spelling, "provide" passes (workbuddy2api-hub SANITIZE_REWRITES).
 	s = strings.ReplaceAll(s,
@@ -1086,7 +1146,17 @@ func sanitizeBlockedTemplates(s string) string {
 	// later turn of that conversation — the hyphenated spelling passes and
 	// reads the same. This is the poisoning-loop breaker; it runs in the
 	// all-roles set precisely because pastes land in user messages.
-	s = strings.ReplaceAll(s, "11128", "11-128")
+	// v0.9.80: word-boundary match instead of a bare substring replace —
+	// the gate trigger is the BARE code ("code 11128", `"code":11128`),
+	// where the digits stand as their own token; a 11128 embedded inside a
+	// longer digit run (timestamps like 1729111280, order numbers like
+	// 900111285) is ordinary user data, and rewriting it silently corrupted
+	// logs and code the model was asked to read (probe-verified on 0.9.79).
+	// \b keeps every known paste shape covered — spaces, punctuation and
+	// CJK neighbors are all non-word bytes, so the boundary fires — while
+	// longer digit runs (and letter-flanked forms like x11128x) pass
+	// through untouched, same as the reference's own trigger shape.
+	s = rePastedErrorCode.ReplaceAllString(s, pastedErrorCodeReplacement)
 	return s
 }
 
@@ -1227,6 +1297,10 @@ func sanitizeIdentitySentences(s string) string {
 		}
 		return prefix + identitySelfIntroReplacement
 	})
+	// v0.9.81: DSH file-reference segment — runs between the verb family
+	// and the brand shrink, mirroring the reference order (identity
+	// sentence -> GUI segment -> file-reference -> brand).
+	out = reDshFileRef.ReplaceAllString(out, "${1}that ${2}")
 	out = reBrandProse.ReplaceAllString(out, brandProseReplacement)
 	return out
 }

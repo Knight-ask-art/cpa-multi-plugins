@@ -217,7 +217,7 @@ func upstreamStatusError(status int, err error) error {
 		// "skip this credential"), while errorEnvelopeFor reports 429 +
 		// Retry-After to the client and the pair is cooled for the quoted wait.
 		wait := resourceLimitRetryAfter(err.Error())
-		log.Printf("qoder: resource_limit status=%d wait=%s — cooling pair", status, wait)
+		log.Printf("qoder: resource_limit status=%d wait=%s empty_queue=%v — cooling pair", status, wait, resourceLimitQueueEmpty(err.Error()))
 		// Status-less on purpose: a 4xx from a streamed request makes the host
 		// re-execute (bootstrap retry) until its budget runs out and then
 		// report a bare 500; a plain error cools the pair and lets the host

@@ -46,6 +46,17 @@ const (
 	resourceLimitRetryAfterDefault = 30 * time.Second
 	resourceLimitRetryAfterMin     = 5 * time.Second
 	resourceLimitRetryAfterMax     = 10 * time.Minute
+	// resourceLimitEmptyQueueCooldown is the pair cooldown for a ticket that
+	// reports queueCount == 0 (upstream qoder 0.8.71/#67, folded onto this
+	// line in 0.8.81). Such a ticket still quotes retryAfterSeconds: 30, but
+	// the depth says nobody is ahead and the third consecutive probe from one
+	// credential answered 200 — the 30s is boilerplate. The local design does
+	// not run a retry ladder (0.8.79 parks the stream and moves scheduling to
+	// the other credential), so the equivalent is to cool the pair for ONE
+	// short window instead of a minute: the model leaves the per-credential
+	// catalog briefly, the sibling account takes the traffic, and the pair is
+	// offered again almost immediately.
+	resourceLimitEmptyQueueCooldown = 12 * time.Second
 )
 
 // isResourceLimitFailure reports the qoder throttle family. Keys on the
@@ -112,6 +123,55 @@ func resourceLimitWaitFields(body string) map[string]int64 {
 	return out
 }
 
+// resourceLimitQueueEmpty reports a head-of-queue ticket: the body carried a
+// numeric queueCount of 0. A ticket with no queueCount at all, or one whose
+// queueCount is JSON null, is NOT head-of-queue — upstream qoder 0.8.72
+// (review follow-up on #67) found that a null parsed as a numeric zero and
+// rode the fast path instead of the wait the ticket asked for. Here the two
+// share a code path (resourceLimitWaitFields only records positive numbers),
+// so the depth is read separately with the null case made explicit.
+func resourceLimitQueueEmpty(body string) bool {
+	n, seen := resourceLimitQueueDepth(body)
+	return seen && n == 0
+}
+
+// resourceLimitQueueDepth reads queueCount as (depth, reported). reported is
+// false when the key is absent, null, or not numeric — only a real number
+// counts as "the ticket said so".
+func resourceLimitQueueDepth(body string) (int, bool) {
+	var walk func(raw string) (int, bool)
+	walk = func(raw string) (int, bool) {
+		var m map[string]any
+		if json.Unmarshal([]byte(raw), &m) != nil {
+			return 0, false
+		}
+		var nested string
+		for k, v := range m {
+			switch n := v.(type) {
+			case float64:
+				if strings.EqualFold(k, "queueCount") {
+					return int(n), true
+				}
+			case string:
+				if strings.EqualFold(k, "queueCount") {
+					if d, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+						return d, true
+					}
+					return 0, false
+				}
+				if k == "message" || k == "details" {
+					nested = n
+				}
+			}
+		}
+		if nested != "" {
+			return walk(nested)
+		}
+		return 0, false
+	}
+	return walk(strings.TrimSpace(body))
+}
+
 // resourceLimitRetryAfter reads the wait the upstream quoted. Unparseable or
 // absent → the default; clamped so one bad body cannot freeze a model.
 func resourceLimitRetryAfter(body string) time.Duration {
@@ -130,6 +190,9 @@ func resourceLimitRetryAfter(body string) time.Duration {
 				break
 			}
 		}
+	}
+	if resourceLimitQueueEmpty(body) {
+		return resourceLimitEmptyQueueCooldown
 	}
 	if wait <= 0 {
 		return resourceLimitRetryAfterDefault

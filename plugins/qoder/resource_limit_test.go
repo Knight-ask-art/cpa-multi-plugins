@@ -106,8 +106,10 @@ func TestResourceLimitCoolsPairForUpstreamWait(t *testing.T) {
 	if until.IsZero() {
 		t.Fatal("resource_limit must cool the pair")
 	}
-	if got := until.Sub(base); got != 30*time.Second {
-		t.Fatalf("cooldown = %v, want the upstream's 30s", got)
+	// 0.8.81: this body reports queueCount == 0, i.e. head of the queue, so the
+	// boilerplate 30s quote is replaced by the short window (upstream 0.8.71).
+	if got := until.Sub(base); got != resourceLimitEmptyQueueCooldown {
+		t.Fatalf("cooldown = %v, want the head-of-queue window %v", got, resourceLimitEmptyQueueCooldown)
 	}
 	rows := cooldownSnapshotFor("q-cn")
 	if len(rows) != 1 || rows[0]["reason"] != string(cooldownReasonResourceLimit) {
@@ -119,7 +121,7 @@ func TestResourceLimitCoolsPairForUpstreamWait(t *testing.T) {
 	}
 	// After the wait the pair is offered again.
 	restore()
-	restore2 := withCooldownNow(t, base.Add(31*time.Second))
+	restore2 := withCooldownNow(t, base.Add(resourceLimitEmptyQueueCooldown+time.Second))
 	defer restore2()
 	if modelIsCooling("q-cn", "qunmodel") {
 		t.Fatal("pair still cooling after the upstream's wait")

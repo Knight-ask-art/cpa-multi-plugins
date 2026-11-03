@@ -344,7 +344,7 @@ func recordUpstreamFailure(authID, model string, status int, body string) {
 	if isResourceLimitFailure(body) {
 		wait := resourceLimitRetryAfter(body)
 		markModelCooldownFor(authID, model, cooldownReasonResourceLimit, wait)
-		log.Printf("qoder: resource_limit model=%s auth=%s — cooling %s (upstream wait)", model, authID, wait)
+		log.Printf("qoder: resource_limit model=%s auth=%s — cooling %s (empty_queue=%v)", model, authID, wait, resourceLimitQueueEmpty(body))
 		return
 	}
 	if status == 429 || isSoftRateLimit(status, body) {

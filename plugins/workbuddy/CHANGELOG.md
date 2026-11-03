@@ -1,10 +1,61 @@
 # Changelog
 
-This fork tracks upstream mmqz/cpa-multi-plugins. The 0.9.68-0.9.79 sections
-below are upstream's release notes, merged onto this tree from 0.9.70. The
+This fork tracks upstream mmqz/cpa-multi-plugins. The 0.9.68-0.9.82 sections
+below are upstream's release notes, merged onto this tree from 0.9.70.
+0.9.80/0.9.81 (11-128 family members four and the pasted-code word boundary)
+and 0.9.82 (issue #68, `auth.parse` carries the operator fields) are this
+tree's own folds; the 0.9.81 live suite and report are under `docs/`. The
 local-only sections that follow 0.9.68 (0.9.61 Intl prompt-cache alignment,
 0.9.60 Intl conversation headers, and this fork's earlier convergence notes)
 stay at the bottom for history.
+
+## 0.9.82
+
+### The auth.parse response carries the operator fields (issue #68)
+
+#25 fixed the file side (the save funnel re-injects proxy_url and friends),
+but the panel proxy still reset to "none" overnight. The missing half: the
+host rebuilds its in-memory Auth record from the auth.parse response, and its
+own loader paths do not re-read proxy_url / prefix / priority from the file —
+only the management panel's update path syncs them. So every plugin-side
+rewrite (nightly keepalive / credits note) upserted a memory record with an
+empty proxy, and a restart loaded one the same way: panel shows "no proxy",
+and the per-auth outbound proxy silently stops applying even though the file
+still carries it. The host's persist path (pluginTokenStorage ->
+mergedStorageJSON) also rebuilds the file from StorageJSON + Metadata, so keys
+absent from the parse Metadata could be dropped from the file on the next
+persist.
+
+- `host_owned_fields.go` (new): `applyHostOwnedAuthFields` copies the issue
+  #25 whitelist from the physical document's top level into the AuthData —
+  `proxy_url`/`prefix` ride the dedicated AuthData fields the host applies
+  verbatim, every whitelisted key rides Metadata for the persist path.
+- `handleParseAuth` wiring: applied after the typed build, before the
+  ID/FileName echo fixups.
+- Tests: unit matrix (whitelist copy, number survival, absent keys stay
+  absent, malformed payload untouched) plus an end-to-end handleParseAuth
+  case asserting ProxyURL / Prefix / Metadata["priority"] on the response.
+
+## 0.9.81
+
+### The fourth 11-128 family member: the DSH file-reference segment (field report 2026-10-28, persistent after 0.9.79)
+
+Second field report on the same CN realm / deepseek-v4.1-flash deployment: after updating to 0.9.79 the requests STILL died 400 `code 11128` — the scrubber had covered three of the family members and the fourth was still shipping verbatim. Root cause located in the reference cluster (workbuddy2api-hub #675/#677/#680, three converging fix PRs #681/#683/#684, single-variable replays 2026-10-27/28): DSH's official `@deepseek-ai/dsh-file-reference` plugin (pulled in via `@deepseek-ai/dsh-api-session-controller`) injects `FILE_REFERENCE_PROMPT` into the system prompt, and that segment is a fourth content trigger. Each sentence alone passes (200); contiguous they 400 — #683 measured the A+B pair as the unit on 10-27, #684 measured the full five-sentence paragraph as the unit on the next day's pool (the gate tightened in between; testing only the first two sentences can misread as "fixed"). DSH carries the segment on every request, which is why the whole client appeared hard-down.
+
+- `reDshFileRef`: insert exactly one `that` into sentence A — `Tokens prefixed with @ are paths the user explicitly referenced.` → `... paths that the user explicitly referenced.` The meaning is preserved verbatim, the segment stops matching, and the same one-word insertion breaks both observed boundaries (pair and full paragraph). Capture groups keep the original case; the rewrite is naturally idempotent (the fixed sentence can never match the pattern again — no lookahead needed in RE2). Scope matches the GUI segment: system/developer/assistant only; user/tool byte-identical (#537).
+- `reCCKeyValue` (all roles, `sanitizeBlockedTemplates`): Claude Code's `cc_*` key-value metadata pairs (`cc_entrypoint=...`) strip with the same semantics as the reference's `SANITIZE_KV_RE` (in their tree since the #516 era, same fingerprint family as the billing header) — a coverage gap 0.9.79 had left open. `\b` keeps identifier-shaped hosts (`foo_cc_x=`) out; a bounded fixpoint loop handles nested pairs; without a `;` the value runs to end of line exactly as the reference behaves.
+- Tests: `TestSanitizeDshFileRefParagraph` (full-paragraph rewrite, A-alone, idempotence, case preservation, embedding, unrelated @ text — e-mail / npm package / Windows path), `TestSanitizeDshFileRefRoleScope` (system/developer/assistant rewritten, user/tool pinned), `TestSanitizeCCKeyValuePairs` (five strip shapes + boundary pins + user-role reach), and the e2e current-DSH body extended with the full FILE_REFERENCE_PROMPT segment.
+- 11-128 error copy updated to the 0.9.81 coverage set (identity families, brand co-occurrence, GUI + file-reference segments, cc_ metadata, pasted error text).
+
+## 0.9.80
+
+### The pasted-error breaker stops eating embedded digits (review catch on 0.9.79)
+
+0.9.79's poisoning-loop breaker (`11128` → `11-128`, all roles) was a bare substring replace, so it also rewrote the code embedded inside longer digit runs — probe on 0.9.79: `ts=1729111280` left as `ts=172911-1280`, `order 900111285` as `90011-1285`, `ref=311128` as `ref=311-128`. That is ordinary user data (timestamps, order numbers, ports) the model was asked to read, silently corrupted — the same desync-from-disk argument #537 uses to keep user/tool content untouched.
+
+- The gate's verified trigger shapes are all the BARE code as its own token — `code 11128 ...` (HTTP error line) and `{"code":11128,...}` (JSON body) — plus CJK-flanked mentions (`错误码11128`). `\b11128\b` (ASCII word boundary) fires for every one of those: spaces, `:`, `,`, quotes and CJK bytes are all non-word neighbors.
+- Longer digit runs (`1729111280`, `900111285`) and letter-flanked forms (`x11128x`, hash fragments, identifiers) now pass through byte-identical.
+- `identity_family_test.go`: six new matrix cases pin the boundary (json value, CJK-flanked, timestamp, order number, prefix-embedded, letter-flanked); all 0.9.79 coverage unchanged and green, full suite green under `-race`.
 
 ## 0.9.79
 
