@@ -117,14 +117,29 @@ func TestPoolExpiryEncodings(t *testing.T) {
 
 // TestParsePoolExpiry_CustomTimeZone: the rendered form is +08:00 so the panel
 // can slice the date without re-localising.
+//
+// The fixture is relative to now: it used to be a literal 2026-10-31 23:59,
+// which silently became "already expired" the day after and failed the test
+// for a reason that had nothing to do with the code.
 func TestParsePoolExpiry_CustomTimeZone(t *testing.T) {
-	ms := time.Date(2026, 10, 31, 23, 59, 0, 0, time.FixedZone("CST", 8*3600)).UnixMilli()
-	iso, never, expired := poolExpiry(quotaPool{ExpiresAt: float64(ms)}, time.Now())
+	expiry := time.Now().Add(48 * time.Hour).In(time.FixedZone("CST", 8*3600))
+	want := expiry.Format("2006-01-02T15:04:05+08:00")
+	iso, never, expired := poolExpiry(quotaPool{ExpiresAt: float64(expiry.UnixMilli())}, time.Now())
 	if never || expired {
-		t.Fatalf("never=%v expired=%v", never, expired)
+		t.Fatalf("never=%v expired=%v (expiry %s)", never, expired, want)
 	}
-	if iso != "2026-10-31T23:59:00+08:00" {
-		t.Fatalf("iso = %q", iso)
+	if iso != want {
+		t.Fatalf("iso = %q, want %q", iso, want)
+	}
+	// The +08:00 offset is the point of the test: the renderer must not fall
+	// back to UTC just because the host clock sits in another zone.
+	if !strings.HasSuffix(iso, "+08:00") {
+		t.Fatalf("iso = %q, want a +08:00 offset", iso)
+	}
+	// And an expiry in the past is still reported as expired.
+	past := time.Now().Add(-time.Hour).In(time.FixedZone("CST", 8*3600))
+	if _, _, expired := poolExpiry(quotaPool{ExpiresAt: float64(past.UnixMilli())}, time.Now()); !expired {
+		t.Fatal("a past expiry must read as expired")
 	}
 }
 
