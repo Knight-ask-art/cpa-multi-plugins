@@ -187,10 +187,129 @@ func applyDerivedIdentityCN(lc *loginCtx, uid string) {
 	if id == nil {
 		return
 	}
+	// v0.12.80: 该账号已有绑定的设备身份（旧凭据 / 上一次登录留下的
+	// .trae-account-identity-<uid>.json）时优先沿用。服务端绑定只在
+	// 链创建那一刻写入且不可重绑（bound_exchange.go / live 实证），
+	// 新派生身份在已存在的链上交换必然 20403，只有原设备身份能通过。
+	dir := strings.TrimSpace(lc.authDir)
+	if dir == "" {
+		dir = cachedAuthDir()
+	}
+	if bound := boundAccountIdentity(dir, lc.variant, uid); bound != nil {
+		log.Printf("trae login: reusing the account's bound device identity (uid=%s variant=%s deviceId=%s machineId=%s source=%s) — binding is immutable per token chain",
+			strings.TrimSpace(uid), id.Variant, bound.DeviceID, bound.MachineID, bound.Source)
+		id = bound
+	}
 	lc.deviceID, lc.machineID = id.DeviceID, id.MachineID
 	lc.devicePublicKey, lc.devicePrivateKey = id.DevicePublicKey, id.DevicePrivateKey
 	log.Printf("trae login: per-account device identity derived (uid=%s variant=%s deviceId=%s machineId=%s)",
 		strings.TrimSpace(uid), id.Variant, id.DeviceID, id.MachineID)
+}
+
+// accountIdentityFilePattern is the per-ACCOUNT bound-device record; %s is the
+// uid. Dot-prefixed so the host's credential claim logic never reads it.
+const accountIdentityFilePattern = ".trae-account-identity-%s.json"
+
+func accountIdentityPath(authDir, uid string) string {
+	return filepath.Join(authDir, fmt.Sprintf(accountIdentityFilePattern, strings.TrimSpace(uid)))
+}
+
+// boundAccountIdentity returns the device identity an account's token chain is
+// ALREADY bound to, if this install remembers it: the persisted per-account
+// record first, then any existing credential of the same uid (whose
+// deviceId/machineId/key pair are exactly what the chain was created with).
+// Returns nil when the account has no history here. Never mints anything.
+func boundAccountIdentity(authDir, variant, uid string) *deviceIdentity {
+	u := strings.TrimSpace(uid)
+	if u == "" || strings.TrimSpace(authDir) == "" {
+		return nil
+	}
+	if id := loadAccountIdentity(authDir, u); id != nil {
+		return id
+	}
+	creds, err := auth.LoadDir(authDir)
+	if err != nil {
+		return nil
+	}
+	for _, a := range creds {
+		if strings.TrimSpace(a.UID) != u {
+			continue
+		}
+		if a.Variant != "" && normalizeVariant(a.Variant) != normalizeVariant(variant) {
+			continue
+		}
+		if strings.TrimSpace(a.DeviceID) == "" || a.DevicePublicKey == "" || a.DevicePrivateKey == "" {
+			continue
+		}
+		id := &deviceIdentity{
+			DeviceID:         a.DeviceID,
+			MachineID:        a.MachineID,
+			DevicePublicKey:  a.DevicePublicKey,
+			DevicePrivateKey: a.DevicePrivateKey,
+			Variant:          normalizeVariant(variant),
+			Source:           "credential:" + filepath.Base(a.FilePath),
+			CreatedAt:        time.Now().Unix(),
+		}
+		persistAccountIdentityBestEffort(authDir, u, id)
+		return id
+	}
+	return nil
+}
+
+// loadAccountIdentity reads the persisted per-account bound identity; any
+// problem (missing/corrupt file, no keys) degrades to nil.
+func loadAccountIdentity(authDir, uid string) *deviceIdentity {
+	raw, err := os.ReadFile(accountIdentityPath(authDir, uid))
+	if err != nil {
+		return nil
+	}
+	var id deviceIdentity
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return nil
+	}
+	if strings.TrimSpace(id.DeviceID) == "" || id.DevicePublicKey == "" || id.DevicePrivateKey == "" {
+		return nil
+	}
+	return &id
+}
+
+// rememberLoginBoundIdentity persists the identity a SUCCESSFUL login
+// exchanged with, so a later re-login of the same account (even after its
+// credential file is gone) presents the chain's own device again. No-op when
+// the identity is incomplete.
+func rememberLoginBoundIdentity(authDir, variant, uid, deviceID, machineID, pub, priv string) {
+	if strings.TrimSpace(uid) == "" || strings.TrimSpace(deviceID) == "" || pub == "" || priv == "" {
+		return
+	}
+	dir := strings.TrimSpace(authDir)
+	if dir == "" {
+		dir = cachedAuthDir()
+	}
+	persistAccountIdentityBestEffort(dir, uid, &deviceIdentity{
+		DeviceID:         deviceID,
+		MachineID:        machineID,
+		DevicePublicKey:  pub,
+		DevicePrivateKey: priv,
+		Variant:          normalizeVariant(variant),
+		Source:           "login",
+		CreatedAt:        time.Now().Unix(),
+	})
+}
+
+// persistAccountIdentityBestEffort stores the bound identity for FUTURE logins
+// of the same account (a re-login after the credential is gone must still
+// present the chain's device). Failures only log — the current login proceeds.
+func persistAccountIdentityBestEffort(authDir, uid string, id *deviceIdentity) {
+	if strings.TrimSpace(authDir) == "" || id == nil {
+		return
+	}
+	raw, err := json.MarshalIndent(id, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := atomicWriteJSON(accountIdentityPath(authDir, uid), raw); err != nil {
+		log.Printf("trae device identity: persist account identity %s: %v — login continues", accountIdentityPath(authDir, uid), err)
+	}
 }
 
 // applyDerivedIdentityIntl is the intl-flow counterpart of
@@ -202,6 +321,12 @@ func applyDerivedIdentityIntl(lc *intlloginCtx, uid string) {
 	id := deriveAccountDeviceIdentity(variantIntl, uid)
 	if id == nil {
 		return
+	}
+	// v0.12.80: 同 applyDerivedIdentityCN —— 已绑定账号沿用原设备身份。
+	if bound := boundAccountIdentity(cachedAuthDir(), variantIntl, uid); bound != nil {
+		log.Printf("trae-intl login: reusing the account's bound device identity (uid=%s deviceId=%s machineId=%s source=%s)",
+			strings.TrimSpace(uid), bound.DeviceID, bound.MachineID, bound.Source)
+		id = bound
 	}
 	lc.deviceID, lc.machineID = id.DeviceID, id.MachineID
 	lc.devicePublicKey, lc.devicePrivateKey = id.DevicePublicKey, id.DevicePrivateKey

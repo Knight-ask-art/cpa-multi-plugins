@@ -106,6 +106,9 @@ const (
 	// CN 时区（auth 为 trae-solo-cn-* 的部署即如此）。
 	defaultCheckinHour = 0
 	defaultRefreshSkew = 24 * time.Hour
+	// v0.12.81 保活：每 30 分钟对齐池子并刷新 6h 内到期的 token。
+	defaultKeepAliveEvery = 30 * time.Minute
+	defaultKeepAliveSkew  = 6 * time.Hour
 
 	// Account cache TTL for credits/checkin status.
 	accountCacheTTL = 5 * time.Minute
@@ -139,7 +142,7 @@ const (
 // version is injected at build time via -ldflags "-X main.version=...".
 // Keep the default in sync with the release tag: the shipped build.sh does
 // NOT inject it (only "-s -w"), so the plugin reports this literal value.
-var version = "0.12.77"
+var version = "0.12.84"
 
 var (
 	hostAPI *C.cliproxy_host_api
@@ -225,6 +228,12 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_a
 		CheckinHour:  defaultCheckinHour,
 		RefreshHours: []int{3},
 		RefreshSkew:  defaultRefreshSkew,
+		// v0.12.81 保活：每轮从 AuthDir 重新扫描凭据对齐池子 —— 宿主重启后
+		// 池子原本是空的，签到/刷新会整天空转。AuthDir 要等宿主第一条带
+		// HostConfigSummary 的 RPC 才拿到，拿不到时 loader 返回空、池子不动。
+		AuthLoader:     keepAliveAuths,
+		KeepAliveEvery: defaultKeepAliveEvery,
+		KeepAliveSkew:  defaultKeepAliveSkew,
 	})
 	go sched.Run(schedulerCtx)
 
@@ -1448,25 +1457,14 @@ func handlePollLogin(request []byte) ([]byte, error) {
 		if keyErr != nil {
 			return fail(fmt.Sprintf("device key pair: %v", keyErr))
 		}
-		di := buildOfficialDeviceInfo(
-			lc.deviceID, lc.machineID, oauthPlatformCodeFor(lc.variant), oauthDeviceName,
-			oauthDeviceBrand, upstream.IdeVersion, oauthDeviceType, oauthOSVersion, pubKeyPEM,
-		)
-		tokenBody := map[string]any{
-			"ClientID":     upstream.ClientIDFor(lc.variant),
-			"AuthCode":     lc.authCode,
-			"CodeVerifier": lc.codeVerifier,
-			"DeviceInfo":   di,
-			"IDEVersion":   upstream.IdeVersion,
-		}
-		bodyBytes, _ := json.Marshal(tokenBody)
-		tokenRaw, exErr := exchangeTokenCandidates(
-			authCodeExchangeURLsCN(loginHost), bodyBytes)
+		// v0.12.79: 20403 自愈 —— 派生身份被拒时用授权页的 bootstrap 身份重试一次。
+		res, exErr := exchangeCNAuthCode(lc, loginHost, pubKeyPEM, privKeyPEM)
 		if exErr != nil {
 			return fail(exErr.Error())
 		}
-		lcDevicePrivateKey = privKeyPEM
-		lcDevicePublicKey = pubKeyPEM
+		lcDevicePrivateKey = res.DevicePrivateKey
+		lcDevicePublicKey = res.DevicePublicKey
+		tokenRaw := res.Raw
 		exchangeRaw = tokenRaw
 		// Parse token response (multiple field names supported per cockpit-tools).
 		accessToken, refreshToken, expiresAt = parseExchangeTokenResponse(tokenRaw)
@@ -1551,6 +1549,9 @@ func handlePollLogin(request []byte) ([]byte, error) {
 
 	// Register in pool.
 	accountPool.Add(a)
+	// v0.12.80: 记住这次成功登录实际使用的设备身份（该账号 token 链的绑定
+	// 设备），供以后重新登录时复用 —— 绑定不可重绑，派生身份换不上。
+	rememberLoginBoundIdentity(lc.authDir, lc.variant, a.UID, lc.deviceID, lc.machineID, lcDevicePublicKey, lcDevicePrivateKey)
 
 	// Cleanup login state (+ v0.12.17: outcome cache & pending-file clear).
 	recordLoginOutcome(state, true, "")
@@ -1969,6 +1970,37 @@ func stringOr(v any) string {
 	return ""
 }
 
+// keepAliveAuths 返回当前可保活的 trae 凭据。
+//
+// v0.12.81: AuthDir 优先取宿主给过的值（HostConfigSummary），没有时从 CPA
+// 的 ./config.yaml（oauth.auth-dir）本地发现 —— 宿主重启后、还没收到任何
+// RPC 的那段时间也能立刻保活。绝不能在这里调 host.auth.* 之类的主机回调：
+// 保活 goroutine 不在插件调用上下文里，实测会卡死。
+func keepAliveAuths() []*auth.Auth {
+	dir := cachedAuthDir()
+	if dir == "" {
+		if dir = authDirFromConfigFile(); dir != "" {
+			// 与宿主稍后给出的值一致；宿主值之后会覆盖它。
+			rememberAuthDir(dir)
+			log.Printf("keepalive: auth dir %q discovered from config.yaml", dir)
+		}
+	}
+	if dir == "" {
+		log.Printf("keepalive: auth dir unknown yet (no HostConfigSummary, no ./config.yaml oauth.auth-dir) — will retry")
+		return nil
+	}
+	list, err := auth.LoadDir(dir)
+	if err != nil {
+		log.Printf("keepalive: scan %s: %v — will retry", dir, err)
+		return nil
+	}
+	if len(list) == 0 {
+		log.Printf("keepalive: no trae credentials in %s yet — will retry", dir)
+		return nil
+	}
+	return list
+}
+
 func handleRefreshAuth(request []byte) ([]byte, error) {
 	captureAuthDir(request) // v0.12.17: restore-path AuthDir warm
 
@@ -2107,6 +2139,56 @@ func streamClose(streamID string) {
 	}
 	body, _ := json.Marshal(map[string]any{"stream_id": streamID})
 	_, _ = hostCall(pluginabi.MethodHostStreamClose, body)
+}
+
+// -----------------------------------------------------------------------------
+// 客户端侧 SSE 分帧（2026-10-17）
+// -----------------------------------------------------------------------------
+//
+// 宿主把插件 chunk 送去客户端之前有两条完全不同的路：
+//
+//  1. 原生 OpenAI 端点（/v1/chat/completions、/v1/completions）——
+//     openai_handlers.go 自己给每个 chunk 套上 data: 前缀并补空行，插件
+//     必须给裸 JSON，再带前缀就变成 data: data: {...}（v0.12.36 的结论）。
+//
+//  2. 其余客户端（Claude Code 走 /v1/messages）——宿主先经
+//     pluginhost/adapters_executors.go:translateExecutorStreamChunks 把 chunk
+//     送进 sdktranslator.TranslateStream 的响应转换器，而 OpenAI→Claude 的
+//     流式转换器（translator/openai/claude/openai_claude_response.go）第一件
+//     事就是：不是 data: 开头的 rawJSON 直接丢弃（返回空切片），宿主也不回退。
+//
+//     2026-10-17 实测：TRAE 五个模型（glm-5.2 / kimi-k2.6 / deepseek-v4.1-flash
+//     / Doubao-Seed-2.1-Turbo / glm-5.3-flash）在 Claude Code 下流式一律只剩
+//     尾巴（message_delta + message_stop，HTTP 200 / 205 字节、usage 0/0），
+//     文本与 tool_use 全丢；Claude Code 永远走流式，所以表现为「完全不会调用
+//     工具」。同一模型非流式正常（非流式转换器直接解析裸 JSON，不查前缀），
+//     同仓库另外四个插件（workbuddy / qoder / mimo / zcode）的流式也正常——
+//     它们的泵里本来就有这层判断，只有 trae 漏了。
+//
+// v0.12.36 那条「必须裸 JSON」的结论本身没错，只是只对原生 OpenAI 客户端成立：
+// 它是在 deepseek-harness（OpenAI 客户端）报的 data: data: {...} 上得的结论，
+// 被当成了放之四海皆准。转换器继续吐裸 JSON（TestConvertSOLOStreamChunksAreBareJSON
+// 照旧成立），分帧只发生在出站那一步。
+func clientNeedsSSEFrame(metadata map[string]any) bool {
+	path, _ := metadata["request_path"].(string)
+	switch strings.ToLower(strings.TrimSpace(path)) {
+	case "/v1/chat/completions", "/v1/completions":
+		return false
+	default:
+		// 缺 metadata 时按「要翻译」处理：原生 OpenAI 路径总会带 request_path，
+		// 而 Claude / Responses 路径少补一次前缀就是整条流静默变空。
+		return true
+	}
+}
+
+// sseFrameChunk 按客户端类型给一帧裸 JSON 补上 data: 前缀（不改动入参）。
+func sseFrameChunk(metadata map[string]any, chunk []byte) []byte {
+	if !clientNeedsSSEFrame(metadata) {
+		return chunk
+	}
+	framed := make([]byte, 0, len(chunk)+len("data: "))
+	framed = append(framed, "data: "...)
+	return append(framed, chunk...)
 }
 
 // soloFaultTracker 记录一次流里出现过的第一个流内错误。
@@ -2306,14 +2388,14 @@ func handleExecStream(request []byte) ([]byte, error) {
 		go func() {
 			defer rc.Close()
 			for _, chunk := range head {
-				if err := streamEmit(req.StreamID, chunk); err != nil {
+				if err := streamEmit(req.StreamID, sseFrameChunk(req.Metadata, chunk)); err != nil {
 					return
 				}
 			}
 			for chunk := range ch {
 				// Emit failure = the host stream is gone (client
 				// disconnected); stop reading the dead upstream.
-				if err := streamEmit(req.StreamID, chunk); err != nil {
+				if err := streamEmit(req.StreamID, sseFrameChunk(req.Metadata, chunk)); err != nil {
 					return
 				}
 			}
@@ -2338,10 +2420,10 @@ func handleExecStream(request []byte) ([]byte, error) {
 	}
 	chunks := make([]pluginapi.ExecutorStreamChunk, 0, len(head)+4)
 	for _, chunk := range head {
-		chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: chunk})
+		chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseFrameChunk(req.Metadata, chunk)})
 	}
 	for chunk := range ch {
-		chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: chunk})
+		chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseFrameChunk(req.Metadata, chunk)})
 	}
 	if !faults.any() {
 		accountPool.NoteSuccess(a.UID)

@@ -14,7 +14,6 @@ import (
 
 	"github.com/mmqz/cpa-multi-plugins/plugins/trae/auth"
 	intlupstream "github.com/mmqz/cpa-multi-plugins/plugins/trae/intlupstream"
-	cnupstream "github.com/mmqz/cpa-multi-plugins/plugins/trae/upstream"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
@@ -401,23 +400,15 @@ func selfCompleteCN(lc *loginCtx, source string) {
 			fail(fmt.Sprintf("device key pair: %v", keyErr))
 			return
 		}
-		di := buildOfficialDeviceInfo(
-			lc.deviceID, lc.machineID, oauthPlatformCodeFor(lc.variant), oauthDeviceName,
-			oauthDeviceBrand, cnupstream.IdeVersion, oauthDeviceType, oauthOSVersion, pubKeyPEM,
-		)
-		tokenBody := map[string]any{
-			"ClientID":     cnupstream.ClientIDFor(lc.variant),
-			"AuthCode":     lc.authCode,
-			"CodeVerifier": lc.codeVerifier,
-			"DeviceInfo":   di,
-			"IDEVersion":   cnupstream.IdeVersion,
-		}
-		bodyBytes, _ := json.Marshal(tokenBody)
-		tokenRaw, exErr := exchangeTokenCandidates(
-			authCodeExchangeURLsCN(lc.loginHost), bodyBytes)
+		// v0.12.79: 20403 自愈 —— 派生身份被拒时用授权页的 bootstrap 身份重试一次。
+		res, exErr := exchangeCNAuthCode(lc, lc.loginHost, pubKeyPEM, privKeyPEM)
 		if exErr != nil {
 			fail(exErr.Error())
 			return
+		}
+		tokenRaw := res.Raw
+		if res.DevicePublicKey != "" {
+			lc.devicePublicKey, lc.devicePrivateKey = res.DevicePublicKey, res.DevicePrivateKey
 		}
 		accessToken, refreshToken, expiresAt = parseExchangeTokenResponse(tokenRaw)
 		if accessToken == "" && refreshToken == "" {
@@ -427,7 +418,7 @@ func selfCompleteCN(lc *loginCtx, source string) {
 		if accessToken == "" {
 			accessToken = refreshToken
 		}
-		cnDevicePublicKey, cnDevicePrivateKey = pubKeyPEM, privKeyPEM
+		cnDevicePublicKey, cnDevicePrivateKey = res.DevicePublicKey, res.DevicePrivateKey
 	}
 	a := &auth.Auth{
 		AccessToken:  accessToken,
@@ -454,6 +445,8 @@ func selfCompleteCN(lc *loginCtx, source string) {
 	a.UID = uid
 	a.Nickname = nickname
 	a.EnterpriseID = entID
+	// v0.12.80: 记住成功交换使用的设备身份，供该账号以后重新登录复用。
+	rememberLoginBoundIdentity(lc.authDir, lc.variant, a.UID, lc.deviceID, lc.machineID, cnDevicePublicKey, cnDevicePrivateKey)
 	storageJSON, _ := json.MarshalIndent(map[string]any{
 		"type":     providerName,
 		"provider": providerName,

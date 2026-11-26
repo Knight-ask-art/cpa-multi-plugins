@@ -1007,10 +1007,14 @@ func intlhandleExecStream(request []byte) ([]byte, error) {
 	// chunk as "data: %s\n\n" (openai_handlers.go), so emitting the raw SSE
 	// body produced "data: data: {...}" on the wire and duplicated the
 	// trailing [DONE] the host appends itself.
+	// 2026-10-17: 这条只对原生 OpenAI 客户端成立。Claude Code 走 /v1/messages，
+	// 宿主会把 chunk 交给 OpenAI→Claude 的流式转换器，而它丢掉一切不以 data:
+	// 开头的帧——整条流因此静默变空（只剩 message_delta + message_stop），
+	// 文本与 tool_use 全丢。所以按客户端类型分帧，见 sseFrameChunk。
 	if req.StreamID != "" {
 		go func() {
 			for _, chunk := range chunks {
-				if err := streamEmit(req.StreamID, chunk.Payload); err != nil {
+				if err := streamEmit(req.StreamID, sseFrameChunk(req.Metadata, chunk.Payload)); err != nil {
 					return
 				}
 			}
@@ -1019,6 +1023,9 @@ func intlhandleExecStream(request []byte) ([]byte, error) {
 		return okEnvelope(streamResponse{
 			Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
 		})
+	}
+	for i := range chunks {
+		chunks[i].Payload = sseFrameChunk(req.Metadata, chunks[i].Payload)
 	}
 	return okEnvelope(streamResponse{
 		Headers: http.Header{"Content-Type": []string{"text/event-stream"}},

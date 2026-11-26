@@ -99,7 +99,7 @@ func convertSOLOStreamToOpenAI(r io.Reader, model string, onErr func(*upstream.S
 							emit(map[string]any{
 								"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 								"choices": []any{},
-								"usage":   map[string]any{"prompt_tokens": int64(pt), "completion_tokens": int64(ct), "total_tokens": int64(tt)},
+								"usage":   cacheAlignedUsage(map[string]any{"prompt_tokens": int64(pt), "completion_tokens": int64(ct), "total_tokens": int64(tt)}, pendingUsage),
 							})
 						}
 						sawDone = true
@@ -135,6 +135,61 @@ func convertSOLOStreamToOpenAI(r io.Reader, model string, onErr func(*upstream.S
 		_ = sawDone // tracked for future use (e.g. conditional [DONE])
 	}()
 	return ch
+}
+
+// cacheAlignedUsage returns the OpenAI usage block for a SOLO/INTL
+// token_usage event with the cache view aligned (workbuddy 0.9.61 parity).
+// The upstream token_usage event carries every counter it knows under its own
+// names; only cached_tokens / cache_read_input_tokens /
+// prompt_tokens_details.cached_tokens are read by CPA's collectors (gjson
+// Exists()), so a hit reported only under an upstream-native key (e.g.
+// cached_tokens directly, or cache_read_input_tokens) must also appear there.
+// Absent keys are filled, reported positive values are never overwritten, and
+// a genuine miss stays empty — nothing is invented.
+func cacheAlignedUsage(base, raw map[string]any) map[string]any {
+	cached := firstPositive(raw, "cached_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens")
+	if raw != nil {
+		if d, ok := raw["prompt_tokens_details"].(map[string]any); ok && cached == 0 {
+			cached = firstPositive(d, "cached_tokens")
+		}
+	}
+	if cached == 0 {
+		return base
+	}
+	base["cached_tokens"] = cached
+	base["cache_read_input_tokens"] = cached
+	base["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
+	return base
+}
+
+// firstPositive returns the first positive count among keys, or 0. JSON
+// numbers decode as float64; integer values (stringified or int64) are
+// tolerated too.
+func firstPositive(m map[string]any, keys ...string) int64 {
+	if m == nil {
+		return 0
+	}
+	for _, k := range keys {
+		switch n := m[k].(type) {
+		case float64:
+			if n > 0 {
+				return int64(n)
+			}
+		case float32:
+			if n > 0 {
+				return int64(n)
+			}
+		case int:
+			if n > 0 {
+				return int64(n)
+			}
+		case int64:
+			if n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 func getFloatVal(m map[string]any, key string) float64 {

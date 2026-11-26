@@ -149,6 +149,48 @@ func parseFlat(raw []byte) (*Auth, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, fmt.Errorf("storage_parse_error: %w", err)
 	}
+	// 2026-10-17: 同机换装兼容。jethub 版 trae 插件把凭据写成 snake_case
+	// （access_token / refresh_token / expires_at / api_host / machine_id /
+	// device_id / enterprise_id），换到本插件后按 camelCase 解析只会得到
+	// "missing accessToken"，整条 trae 通道退化成静态模型表。这里补一层别名，
+	// 让那份凭据可以原地沿用（不必重新登录）。camelCase 优先。
+	var alt struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresAt    int64  `json:"expires_at"`
+		APIHost      string `json:"api_host"`
+		MachineID    string `json:"machine_id"`
+		DeviceID     string `json:"device_id"`
+		EnterpriseID string `json:"enterprise_id"`
+	}
+	_ = json.Unmarshal(raw, &alt)
+	if f.AccessToken == "" {
+		f.AccessToken = alt.AccessToken
+	}
+	if f.RefreshToken == "" {
+		f.RefreshToken = alt.RefreshToken
+	}
+	if f.ExpiresAt == 0 {
+		f.ExpiresAt = alt.ExpiresAt
+	}
+	// jethub 版把过期时间写成毫秒（1793386391262），而 Auth.ExpiresAt 按 Unix
+	// 秒使用。>1e12 一律视为毫秒（1e12 秒 ≈ 公元 33658 年，不可能是真实秒值）——
+	// 不归一化的话 RefreshTokenIfNeeded 永远认为没过期，token 到期才会 401。
+	if f.ExpiresAt > 1e12 {
+		f.ExpiresAt /= 1000
+	}
+	if f.APIHost == "" {
+		f.APIHost = alt.APIHost
+	}
+	if f.MachineID == "" {
+		f.MachineID = alt.MachineID
+	}
+	if f.DeviceID == "" {
+		f.DeviceID = alt.DeviceID
+	}
+	if f.EnterpriseID == "" {
+		f.EnterpriseID = alt.EnterpriseID
+	}
 	return &Auth{
 		AccessToken:      f.AccessToken,
 		RefreshToken:     f.RefreshToken,

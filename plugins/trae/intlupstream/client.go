@@ -431,11 +431,24 @@ func (c *Client) Execute(ctx context.Context, a *Auth, model string, messages []
 			if tt == 0 {
 				tt = pt + ct
 			}
-			resp["usage"] = map[string]any{
+			// v0.12.84: keep the upstream's cache counters on the folded
+			// usage (workbuddy 0.9.61 parity) — the old block dropped every
+			// key but the three totals, so a cache hit never reached CPA.
+			u := map[string]any{
 				"prompt_tokens":     int64(pt),
 				"completion_tokens": int64(ct),
 				"total_tokens":      int64(tt),
 			}
+			if cached := firstPositive(usage, "cached_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens"); cached > 0 {
+				u["cached_tokens"] = cached
+				u["cache_read_input_tokens"] = cached
+				if pd, ok := usage["prompt_tokens_details"].(map[string]any); ok {
+					u["prompt_tokens_details"] = pd
+				} else {
+					u["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
+				}
+			}
+			resp["usage"] = u
 		}
 	}
 	return resp, nil
@@ -558,7 +571,7 @@ func (c *Client) ExecuteStream(ctx context.Context, a *Auth, model string, messa
 					"created": created,
 					"model":   model,
 					"choices": []any{},
-					"usage":   map[string]any{"prompt_tokens": int64(pt), "completion_tokens": int64(ct), "total_tokens": int64(tt)},
+					"usage":   cacheAlignedUsage(map[string]any{"prompt_tokens": int64(pt), "completion_tokens": int64(ct), "total_tokens": int64(tt)}, usage),
 				})
 			}
 		}
@@ -760,6 +773,52 @@ func normalizeExpiresAt(v int64) int64 {
 		return v / 1000
 	}
 	return v
+}
+
+// cacheAlignedUsage returns the OpenAI usage block for a token_usage event
+// with the cache view aligned (workbuddy 0.9.61 parity): the upstream's own
+// counter names are mapped onto cached_tokens / cache_read_input_tokens /
+// prompt_tokens_details.cached_tokens, which is what CPA's collectors read.
+// Absent keys are filled, positive values are never overwritten, and a
+// genuine miss stays empty — nothing is invented.
+func cacheAlignedUsage(base, raw map[string]any) map[string]any {
+	cached := firstPositive(raw, "cached_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens")
+	if raw != nil {
+		if d, ok := raw["prompt_tokens_details"].(map[string]any); ok && cached == 0 {
+			cached = firstPositive(d, "cached_tokens")
+		}
+	}
+	if cached == 0 {
+		return base
+	}
+	base["cached_tokens"] = cached
+	base["cache_read_input_tokens"] = cached
+	base["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
+	return base
+}
+
+// firstPositive returns the first positive count among keys, or 0.
+func firstPositive(m map[string]any, keys ...string) int64 {
+	if m == nil {
+		return 0
+	}
+	for _, k := range keys {
+		switch n := m[k].(type) {
+		case float64:
+			if n > 0 {
+				return int64(n)
+			}
+		case int64:
+			if n > 0 {
+				return n
+			}
+		case int:
+			if n > 0 {
+				return int64(n)
+			}
+		}
+	}
+	return 0
 }
 
 func getFloat(m map[string]any, key string) float64 {

@@ -47,6 +47,42 @@ func TestParseFlat(t *testing.T) {
 	}
 }
 
+// TestParseJethubSnakeCaseFlat 锁定同机换装兼容：jethub 版 trae 插件写的扁平
+// snake_case 凭据必须能被本插件解析（2026-10-17 实测缺这一层时整条 trae 通道
+// 退化成静态模型表，模型 id 从 <uid8>/<name> 变成裸名并与别的插件撞名）。
+func TestParseJethubSnakeCaseFlat(t *testing.T) {
+	raw := []byte(`{"access_token":"at","api_host":"api.trae.cn","device_id":"d1",` +
+		`"disabled":false,"enterprise_id":"ent1","expires_at":1793386391262,` +
+		`"machine_id":"m1","nickname":"n1","refresh_token":"rt","refreshable":true,` +
+		`"region":"trae","type":"trae","uid":"1215436933845536"}`)
+	a, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("jethub snake_case credential must parse: %v", err)
+	}
+	if a.AccessToken != "at" || a.RefreshToken != "rt" || a.ExpiresAt != 1793386391 {
+		t.Errorf("tokens: at=%q rt=%q exp=%d (jethub 毫秒值须归一化成秒)", a.AccessToken, a.RefreshToken, a.ExpiresAt)
+	}
+	if a.APIHost != "api.trae.cn" || a.MachineID != "m1" || a.DeviceID != "d1" {
+		t.Errorf("host/device: host=%q machine=%q device=%q", a.APIHost, a.MachineID, a.DeviceID)
+	}
+	if a.UID != "1215436933845536" || a.EnterpriseID != "ent1" || a.Nickname != "n1" {
+		t.Errorf("account: uid=%q ent=%q nick=%q", a.UID, a.EnterpriseID, a.Nickname)
+	}
+}
+
+// TestParseCamelCaseWinsOverSnakeCase: 两种拼写同时存在时以 camelCase 为准，
+// 免得旧文件里残留的 snake_case 字段覆盖掉新写入的值。
+func TestParseCamelCaseWinsOverSnakeCase(t *testing.T) {
+	raw := []byte(`{"accessToken":"new","access_token":"old","uid":"u","machineId":"m-new","machine_id":"m-old"}`)
+	a, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if a.AccessToken != "new" || a.MachineID != "m-new" {
+		t.Fatalf("camelCase must win: at=%q machine=%q", a.AccessToken, a.MachineID)
+	}
+}
+
 func TestParseMissingToken(t *testing.T) {
 	if _, err := Parse([]byte(`{"uid":"u3"}`)); err == nil {
 		t.Fatal("want error for missing accessToken")

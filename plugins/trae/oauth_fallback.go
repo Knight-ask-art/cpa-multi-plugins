@@ -280,6 +280,9 @@ func loginExchangeErrorHint(code string) string {
 	if code == "20401" {
 		return " — 设备数已达上限（Device limit reached）：该账号绑定的设备位已满。请任选其一：① 在 Trae 官方客户端或网页端的设备管理中解绑不再使用的旧设备后重试登录；② 直接重试登录 —— v0.12.76 起本插件复用本机设备身份登录，不再每次消耗新设备位，若本机曾有该账号的成功凭证即可直接成功 (unbind an old device via the official Trae client/web, or simply retry the login — this install now reuses its own device identity)"
 	}
+	if code == "20403" {
+		return " — 设备绑定不一致（Token device not match）：服务端把该账号的 token 链绑在了另一台设备上。v0.12.79 起会自动用授权页携带的 bootstrap 身份重试一次；若仍失败，说明该账号在本机旧插件时代绑过别的设备、且无法原地续绑 —— 请在 Trae 官方客户端/网页端的设备管理中解绑旧设备后重新登录 (the token chain is bound to a different device; unbind the old device in the official Trae client/web, then log in again)"
+	}
 	return ""
 }
 
