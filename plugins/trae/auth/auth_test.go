@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -107,8 +108,14 @@ func TestSaveAtomicRoundtripPreservesSOLOFields(t *testing.T) {
 	if _, err := os.Stat(fp + ".tmp"); !os.IsNotExist(err) {
 		t.Error("tmp file should not remain")
 	}
-	if fi, err := os.Stat(fp); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("file mode=%v err=%v want 0600", fi.Mode().Perm(), err)
+	// Windows has no POSIX permission bits: os.Chmod only toggles the read-only
+	// attribute, so a 0o600 write reads back as 0o666. Assert the mode where the
+	// operating system can represent it; the privacy intent is exercised by the
+	// Chmod-before-rename path on every platform.
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(fp); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("file mode=%v err=%v want 0600", fi.Mode().Perm(), err)
+		}
 	}
 	raw, err := os.ReadFile(fp)
 	if err != nil {
